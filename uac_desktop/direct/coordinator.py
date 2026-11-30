@@ -254,6 +254,7 @@ class DirectCoordinator:
                     http_port = loopback_port()
                 recovered = False
                 was_paused = False
+                excluded_ip = None
                 while True:
                     ensure_active(self._stop)
                     with self._lock:
@@ -278,7 +279,8 @@ class DirectCoordinator:
                     network = _network_key()
                     with ExitStack() as active:
                         route = self._connect_route(active, settings, options, directory, socks_port,
-                                                    http_port, self._paused, allow)
+                                                    http_port, self._paused, allow, excluded_ip=excluded_ip)
+                        excluded_ip = None
                         ensure_active(self._stop)
                         proxy = WindowsProxy(self._log)
                         active.callback(self._restore_system_proxy, proxy)
@@ -309,6 +311,11 @@ class DirectCoordinator:
                             raise OutputError(f"Direct recovery stopped: {reason}")
                         else:
                             recovered = True
+                            if route.carrier and (detail := route.carrier.stopped_detail()):
+                                self._log(f"Direct carrier stopped: {detail}")
+                                excluded_ip = route.carrier.stale_peer(detail)
+                                if excluded_ip:
+                                    self._log(f"Direct recovery will skip stale carrier {excluded_ip}")
                             self._log(f"Direct recovering: {reason}")
                         self._publish(phase="recovering", detail="Applying the selected DNS" if reason == "dns" else reason, progress=5)
                     if reason not in ("pause", "dns"):
@@ -354,8 +361,8 @@ class DirectCoordinator:
 
     def _connect_route(self, active: ExitStack, settings: DirectSettings, options: DirectOptions,
                        directory: Path, socks_port: int, http_port: int, paused: bool,
-                       allow_tunnel: Callable[[bool], None]) -> _Route:
-        skip = None
+                       allow_tunnel: Callable[[bool], None], *, excluded_ip: str | None = None) -> _Route:
+        skip = excluded_ip
         for _ in range(2):
             with ExitStack() as attempt:
                 try:
@@ -442,17 +449,25 @@ class DirectCoordinator:
                     raise
                 self._log("Direct retrying Xray startup with UDP noise disabled")
         tun = None
+        tun_cleanup = stack.enter_context(ExitStack())
+
+        def open_tun(route_hosts=()):
+            helper = start_tun(directory, settings, socks, options.dns_server, options.routing_mode,
+                               options.processes, options.mtu, _physical_uplink_mtu(), self._stop,
+                               self._log, allow_tunnel, privacy=options.privacy, proxy_port=http,
+                               route_hosts=route_hosts)
+            tun_cleanup.callback(helper.close)
+            tun_cleanup.callback(allow_tunnel, False)
+            return helper
+
         if options.vpn and not paused:
-            tun = start_tun(directory, settings, socks, options.dns_server, options.routing_mode,
-                            options.processes, options.mtu, _physical_uplink_mtu(), self._stop,
-                            self._log, allow_tunnel, privacy=options.privacy, proxy_port=http)
-            stack.callback(tun.close)
-            stack.callback(allow_tunnel, False)
+            tun = open_tun()
         if region and not settings.auto_select_dns:
             country = country_exit()
 
         self._publish(phase="checking", progress=75, detail="Checking DNS and HTTPS payload")
         rounds = 8 if region else 3 if settings.adaptive_client_hello else 2
+        repaired_tun = False
         for index in range(rounds):
             result = verify_payload(probe_port, options.dns_server, self._stop)
             if result.ok and http:
@@ -460,6 +475,16 @@ class DirectCoordinator:
                 result = ProbeResult(output.ok, f"{result.detail}; {output.detail}")
             if result.ok and tun:
                 output = verify_tun(probe_port, options.dns_server, bool(carrier), self._stop)
+                if output.route_mismatch and not repaired_tun and 0 < len(output.route_hosts) <= 8:
+                    repaired_tun = True
+                    self._log(f"Direct TUN repairing conflicting HTTPS routes: {', '.join(output.route_hosts)}")
+                    tun_cleanup.close()
+                    tun = open_tun(output.route_hosts)
+                    output = verify_http_proxy(http) if http else ProbeResult(True, "")
+                    if output.ok:
+                        output = verify_tun(probe_port, options.dns_server, bool(carrier), self._stop)
+                if output.route_mismatch:
+                    raise OutputError(output.detail)
                 result = ProbeResult(output.ok, f"{result.detail}; {output.detail}")
             if result.ok:
                 break

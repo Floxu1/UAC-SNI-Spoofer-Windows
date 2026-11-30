@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import ctypes
+import http.client
+import ipaddress
 import json
 import os
 import socket
@@ -17,7 +19,7 @@ from ..paths import BIN
 from ..pow.tun_guard import KillOnCloseJob, effective_mtu
 from ..proxy_ports import listener_pid
 from .carrier import ensure_active, loopback_port
-from .probe import ProbeResult, recv_exact, trace, verify_dns, verify_https
+from .probe import TRACE_HOST, ProbeResult, recv_exact, trace, verify_dns, verify_https
 from .store import DirectSettings, write_json
 
 DIRECT_XRAY = BIN / "uac-direct-xray.exe"
@@ -26,12 +28,19 @@ DIRECT_NATIVE = BIN / "uac-direct.exe"
 TUN_INTERFACE = "UAC-Spoofer Direct"
 TUN_IPV4 = "172.20.0.1"
 TUN_IPV6 = "fdfe:dcba:9877::1"
+_ROUTE_TARGETS = ("1.1.1.1", "8.8.8.8", "9.9.9.9")
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _MASKS = {"oob": ("--oob", "0"), "record-sni": ("--tlsrec", "2+s")}
 
 
 class OutputError(RuntimeError):
     pass
+
+
+class TunRouteError(OutputError):
+    def __init__(self, detail: str, hosts: tuple[str, ...]) -> None:
+        super().__init__(detail)
+        self.hosts = hosts
 
 
 class OwnedHelper:
@@ -138,11 +147,18 @@ def start_xray(directory: Path, config: dict, socks_port: int, http_port: int,
 
 def build_tun_config(settings: DirectSettings, socks_port: int, dns_server: str,
                      mtu: int, routing_mode: str, processes: Sequence[str], stack: str, *, privacy=None,
-                     proxy_port: int = 0) -> dict:
+                     proxy_port: int = 0, route_hosts: Sequence[str] = ()) -> dict:
     helper_names = [DIRECT_XRAY.name, DIRECT_MASK.name, DIRECT_NATIVE.name, "uac-psiphon.exe"]
     cfg = build_singbox_tun_config(socks_port=socks_port, helper_processes=helper_names)
     cfg["inbounds"][0].update(interface_name=TUN_INTERFACE, mtu=mtu, stack=stack, strict_route=True,
                               address=[f"{TUN_IPV4}/30", f"{TUN_IPV6}/126"])
+    # Two IPv4 halves take precedence over an uplink's competing /0,
+    # while retaining more-specific LAN routes and the physical default.
+    # Keep host routes only for the verification endpoints and session repairs.
+    ipv4_hosts = (*_ROUTE_TARGETS, *(str(ipaddress.IPv4Address(ip)) for ip in route_hosts))
+    cfg["inbounds"][0]["route_address"] = [
+        "0.0.0.0/1", "128.0.0.0/1", "::/0", *(f"{ip}/32" for ip in dict.fromkeys(ipv4_hosts)),
+    ]
     cfg["dns"]["servers"][0]["server"] = dns_server
     cfg["dns"]["strategy"] = "prefer_ipv4" if settings.ipv6 else "ipv4_only"
     rules = cfg["route"]["rules"]
@@ -177,32 +193,108 @@ def require_admin() -> None:
         raise OutputError("Direct VPN requires Administrator access")
 
 
-def _routes_through_tun() -> bool:
+def _tun_interface_index() -> tuple[int | None, int]:
+    iphlp = ctypes.windll.iphlpapi
+    luid = ctypes.c_uint64()
+    expected = ctypes.c_uint32()
+    error = (iphlp.ConvertInterfaceAliasToLuid(ctypes.c_wchar_p(TUN_INTERFACE), ctypes.byref(luid))
+             or iphlp.ConvertInterfaceLuidToIndex(ctypes.byref(luid), ctypes.byref(expected)))
+    return (expected.value if not error else None), error
+
+
+def _best_interface(address: str) -> tuple[int | None, int]:
+    index = ctypes.c_uint32()
+    destination = ctypes.c_uint32(int.from_bytes(socket.inet_aton(address), sys.byteorder))
+    code = ctypes.windll.iphlpapi.GetBestInterface(destination, ctypes.byref(index))
+    return (index.value if not code else None), code
+
+
+def _route_detail(address: str, index: int | None, code: int) -> str:
+    iphlp = ctypes.windll.iphlpapi
+    luid = ctypes.c_uint64()
+    alias = ctypes.create_unicode_buffer(257)
+    if index is not None and iphlp.ConvertInterfaceIndexToLuid(index, ctypes.byref(luid)) == 0:
+        iphlp.ConvertInterfaceLuidToAlias(ctypes.byref(luid), alias, len(alias))
+    return f"{address}: ifIndex={index} alias={alias.value or '?'} code={code}"
+
+
+def _require_tun_destination(address: str) -> None:
+    expected, _ = _tun_interface_index()
+    index, code = _best_interface(address)
+    if expected is None or index != expected:
+        raise TunRouteError(f"Direct TUN does not own the HTTPS route to {_route_detail(address, index, code)}"
+                            f" (expected ifIndex={expected})", (address,) if ipaddress.IPv4Address(address).is_global else ())
+
+
+def _require_tun_trace_routes() -> None:
+    addresses = dict.fromkeys(info[4][0] for info in socket.getaddrinfo(
+        TRACE_HOST, 443, socket.AF_INET, socket.SOCK_STREAM
+    ))
+    conflicts = []
+    details = []
+    for address in addresses:
+        try:
+            _require_tun_destination(address)
+        except TunRouteError as error:
+            conflicts.extend(error.hosts)
+            details.append(str(error))
+    if details:
+        raise TunRouteError("; ".join(details), tuple(conflicts))
+
+
+def _tun_routes(*, diagnose: bool = False) -> ProbeResult:
+    """Check Windows' route table without opening a socket through the kill switch."""
+    if sys.platform != "win32":
+        return ProbeResult(False, "Windows TUN routes unavailable")
+    expected_index, error = _tun_interface_index()
+    routes = [(address, *_best_interface(address)) for address in _ROUTE_TARGETS]
+    ok = expected_index is not None and all(index == expected_index for _, index, _ in routes)
+    if ok and not diagnose:
+        return ProbeResult(True, f"TUN interface {TUN_INTERFACE} (ifIndex={expected_index})")
+    details = [_route_detail(*route) for route in routes]
+    adapter = f"ifIndex={expected_index}" if expected_index is not None else f"error={error}"
+    return ProbeResult(ok, f"{TUN_INTERFACE} {adapter}; " + "; ".join(details))
+
+
+def _udp_route_source() -> str:
+    """Legacy probe, reported on timeouts for comparison with the route table."""
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
             sock.connect(("1.1.1.1", 443))
-            return sock.getsockname()[0] == TUN_IPV4
-    except OSError:
-        return False
+            return sock.getsockname()[0]
+    except OSError as error:
+        return str(error)
 
 
 def verify_tun(socks_port: int, dns_server: str, chained: bool, cancel: threading.Event) -> ProbeResult:
     ensure_active(cancel)
-    if not _routes_through_tun():
-        return ProbeResult(False, "Windows selected a route outside the Direct TUN")
-    dns = verify_dns(0, dns_server)
+    route = _tun_routes()
+    if not route.ok:
+        return ProbeResult(False, route.detail, route_mismatch=True)
+    dns = verify_dns(0, dns_server, expected_source=TUN_IPV4)
     ensure_active(cancel)
     if not dns.ok:
         return dns
-    https = verify_https("https://www.cloudflare.com/cdn-cgi/trace", 0)
-    ensure_active(cancel)
-    if not https.ok or not chained:
+    if not chained:
+        https = ProbeResult(False, "No Direct TUN HTTPS response")
+        for url in ("https://www.cloudflare.com/cdn-cgi/trace", "https://www.google.com/robots.txt"):
+            ensure_active(cancel)
+            https = verify_https(url, 0, expected_source=TUN_IPV4)
+            if https.ok:
+                break
         return https
     try:
-        routed, reference = trace(0).get("ip"), trace(socks_port).get("ip")
+        # The socket's local address may differ from the selected TUN interface.
+        # Check the exact destination's route and independently confirm the exit IP.
+        _require_tun_trace_routes()
+        routed = trace(0, check_destination=_require_tun_destination).get("ip")
+        ensure_active(cancel)
+        reference = trace(socks_port).get("ip")
         if not routed or routed != reference:
             return ProbeResult(False, "Windows TUN traffic did not use the Direct SOCKS exit")
-    except OSError as error:
+    except TunRouteError as error:
+        return ProbeResult(False, str(error), route_mismatch=True, route_hosts=error.hosts)
+    except (OSError, http.client.HTTPException) as error:
         return ProbeResult(False, f"Direct TUN exit could not be verified: {error}")
     return ProbeResult(True, f"TUN DNS and HTTPS verified: {dns.detail}")
 
@@ -210,7 +302,7 @@ def verify_tun(socks_port: int, dns_server: str, chained: bool, cancel: threadin
 def start_tun(directory: Path, settings: DirectSettings, socks_port: int, dns_server: str,
               routing_mode: str, processes: Sequence[str], mtu: int, uplink_mtu: int,
               cancel: threading.Event, log: Callable[[str], None], allow_tunnel: Callable[[bool], None],
-              *, privacy=None, proxy_port: int = 0) -> OwnedHelper:
+              *, privacy=None, proxy_port: int = 0, route_hosts: Sequence[str] = ()) -> OwnedHelper:
     require_admin()
     size = effective_mtu(mtu, uplink_mtu)
     binary = BIN / "sing-box.exe"
@@ -219,7 +311,7 @@ def start_tun(directory: Path, settings: DirectSettings, socks_port: int, dns_se
     for kind, mtu in (("mixed", size), ("gvisor", min(size, 1280)), ("system", min(size, 1280))):
         ensure_active(cancel)
         config = build_tun_config(settings, socks_port, dns_server, mtu, routing_mode, processes, kind,
-                                  privacy=privacy, proxy_port=proxy_port)
+                                  privacy=privacy, proxy_port=proxy_port, route_hosts=route_hosts)
         write_json(path, config)
         runner = OwnedHelper([binary, "run", "-c", path], directory, "TUN", log)
         established = False
@@ -227,16 +319,20 @@ def start_tun(directory: Path, settings: DirectSettings, socks_port: int, dns_se
             deadline = time.monotonic() + 8
             while runner.running() and time.monotonic() < deadline:
                 ensure_active(cancel)
-                if _routes_through_tun():
+                route = _tun_routes()
+                if route.ok:
                     if proxy_port:
                         runner.wait_listener(proxy_port, cancel, socks=False, timeout=3)
                     allow_tunnel(True)
                     established = True
+                    log(f"Direct TUN routes established: {route.detail}")
                     return runner
                 cancel.wait(0.2)
             if not runner.running():
                 runner._reader.join(timeout=1)
-            last_error = runner.last_line or "Direct TUN route startup timed out"
+            last_error = (runner.last_line if not runner.running() and runner.last_line else
+                          f"Direct TUN route startup timed out ({_tun_routes(diagnose=True).detail}; "
+                          f"UDP 1.1.1.1 source={_udp_route_source()})")
             log(f"Direct TUN {kind}/{mtu} failed: {last_error}")
         finally:
             if not established:

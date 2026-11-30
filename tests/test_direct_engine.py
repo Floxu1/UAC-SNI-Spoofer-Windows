@@ -1,4 +1,5 @@
 from dataclasses import replace
+from contextlib import ExitStack
 import socket
 import socketserver
 import struct
@@ -9,12 +10,163 @@ import dns.message
 import dns.rrset
 import pytest
 
-from uac_desktop.direct import carrier, coordinator, probe
+from uac_desktop.direct import carrier, coordinator, output, probe
 from uac_desktop.direct.coordinator import DirectCoordinator, DirectOptions
 from uac_desktop.direct.output import TUN_INTERFACE, build_tun_config
 from uac_desktop.direct.resolvers import MOZILLA_DOH, RESOLVERS, parse_resolver, resolver_catalog
 from uac_desktop.direct.store import DirectSettings, DirectStore, read_json, write_json
 from uac_desktop.direct.xray import build_config
+
+
+@pytest.mark.parametrize("winner,expected", [(12, True), (34, False)])
+def test_direct_tun_readiness_uses_windows_route_table(monkeypatch, winner, expected):
+    def interface_index(_destination, result):
+        result._obj.value = winner
+        return 0
+
+    def tun_index(_luid, result):
+        result._obj.value = 12
+        return 0
+
+    def interface_alias(_luid, buffer, _count):
+        buffer.value = "UAC-Spoofer Direct" if winner == 12 else "Another VPN"
+        return 0
+
+    iphlp = SimpleNamespace(ConvertInterfaceAliasToLuid=lambda *_: 0, ConvertInterfaceLuidToIndex=tun_index,
+                            GetBestInterface=interface_index, ConvertInterfaceIndexToLuid=lambda *_: 0,
+                            ConvertInterfaceLuidToAlias=interface_alias)
+    monkeypatch.setattr(output.sys, "platform", "win32")
+    monkeypatch.setattr(output.ctypes, "windll", SimpleNamespace(iphlpapi=iphlp), raising=False)
+
+    result = output._tun_routes(diagnose=not expected)
+    assert result.ok is expected
+    if not expected:
+        assert "1.1.1.1: ifIndex=34 alias=Another VPN" in result.detail
+
+
+def test_tun_dns_stops_before_transmitting_when_socket_uses_physical_interface(monkeypatch):
+    sent = []
+    closed = []
+    sock = SimpleNamespace(getsockname=lambda: ("192.168.1.2", 55000),
+                           sendall=sent.append, close=lambda: closed.append(True))
+    monkeypatch.setattr(probe.socket, "getaddrinfo", lambda *_: [
+        (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("1.1.1.1", 53))
+    ])
+    monkeypatch.setattr(probe.socket, "create_connection", lambda *_args, **_kwargs: sock)
+
+    result = probe.verify_dns(0, "1.1.1.1", expected_source=output.TUN_IPV4)
+    assert not result.ok and "192.168.1.2" in result.detail
+    assert closed and not sent
+
+
+@pytest.mark.parametrize("route_index,exit_match,accepted", [
+    (94, True, True),
+    (6, True, False),
+    (94, False, False),
+])
+def test_chained_tun_checks_https_destination_and_exit(monkeypatch, route_index, exit_match, accepted):
+    monkeypatch.setattr(output, "_tun_routes", lambda: probe.ProbeResult(True, "TUN ready"))
+    monkeypatch.setattr(output, "_tun_interface_index", lambda: (94, 0))
+    monkeypatch.setattr(output, "_best_interface", lambda address: (route_index, 0))
+    monkeypatch.setattr(output, "_route_detail", lambda address, index, code: f"{address} via {index}")
+    monkeypatch.setattr(output, "verify_dns", lambda *args, **kwargs: probe.ProbeResult(True, "DNS OK"))
+    monkeypatch.setattr(output.socket, "getaddrinfo", lambda *_: [
+        (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("104.16.123.96", 443))
+    ])
+    called = []
+
+    def trace(port, *, check_destination=None):
+        called.append(port)
+        if check_destination:
+            check_destination("104.16.123.96")
+        return {"ip": "192.0.2.1" if port == 0 or exit_match else "192.0.2.2"}
+
+    monkeypatch.setattr(output, "trace", trace)
+    result = output.verify_tun(10856, "1.1.1.1", chained=True, cancel=threading.Event())
+    assert result.ok is accepted
+    assert result.route_mismatch is (route_index != 94)
+    assert called == ([] if route_index != 94 else [0, 10856])
+    assert result.route_hosts == (("104.16.123.96",) if route_index != 94 else ())
+
+
+@pytest.mark.parametrize("repaired", [True, False])
+def test_direct_repairs_only_tun_once_when_https_route_conflicts(tmp_path, monkeypatch, repaired):
+    events = []
+    results = []
+    direct = DirectCoordinator(tmp_path / "data", tmp_path, status=results.append, log=lambda _: None)
+    settings = replace(DirectSettings(), auto_select_dns=False, pinned_dns="")
+    conflict = probe.ProbeResult(False, "HTTPS route via Ethernet", True, ("104.16.123.96",))
+
+    def carrier_start(*args):
+        events.append("carrier-start")
+        return SimpleNamespace(port=19000, selected_peer="192.0.2.1:443",
+                               close=lambda: events.append("carrier-close"))
+
+    def start_tun(*args, route_hosts=(), **kwargs):
+        events.append(("tun-start", route_hosts))
+        args[10](True)
+        return SimpleNamespace(close=lambda: events.append("tun-close"))
+
+    monkeypatch.setattr(direct._carrier, "start", carrier_start)
+    monkeypatch.setattr(coordinator, "build_config", lambda *args, **kwargs: {})
+    monkeypatch.setattr(coordinator, "start_xray", lambda *args, **kwargs: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(coordinator, "start_tun", start_tun)
+    monkeypatch.setattr(coordinator, "loopback_ports", lambda *args, **kwargs: (19001, 19002, 19003))
+    monkeypatch.setattr(coordinator, "_physical_uplink_mtu", lambda: 1500)
+    for name in ("verify_payload", "verify_http_proxy"):
+        monkeypatch.setattr(coordinator, name, lambda *args: probe.ProbeResult(True, "OK"))
+    outcomes = iter((conflict, probe.ProbeResult(True, "TUN verified") if repaired else conflict))
+    monkeypatch.setattr(coordinator, "verify_tun", lambda *args: next(outcomes))
+    monkeypatch.setattr(coordinator, "xray_traffic", lambda *_: None)
+    monkeypatch.setattr(direct, "_read_exit", lambda *_: None)
+    options = DirectOptions(vpn=True, kill_switch=True)
+    with ExitStack() as cleanup:
+        args = (cleanup, settings, options, tmp_path, 10856, 10857, False, lambda allowed: events.append(allowed))
+        if repaired:
+            assert direct._connect_route(*args).tun is not None
+        else:
+            with pytest.raises(output.OutputError, match="HTTPS route via Ethernet"):
+                direct._connect_route(*args)
+    assert events == ["carrier-start", ("tun-start", ()), True, False, "tun-close",
+                      ("tun-start", ("104.16.123.96",)), True, False, "tun-close", "carrier-close"]
+
+
+@pytest.mark.parametrize("detail,excluded", [
+    ("wireguard tunnel stale: no valid data from peer", "162.159.198.38"),
+    ("Direct helper exited (code 1)", None),
+])
+def test_direct_recovery_avoids_only_a_stale_peer(tmp_path, monkeypatch, detail, excluded):
+    calls = []
+    log = []
+    direct = DirectCoordinator(tmp_path / "data", tmp_path, status=lambda _: None, log=log.append)
+    attempt = object.__new__(carrier.NativeAttempt)
+    attempt.selected_peer = "162.159.198.38:443"
+    attempt._failure = detail
+    attempt._process = SimpleNamespace(poll=lambda: 1)
+    attempt._reader = SimpleNamespace(join=lambda **kwargs: None)
+
+    def connect_route(*args, excluded_ip):
+        calls.append(excluded_ip)
+        return SimpleNamespace(tun=None, carrier=attempt if len(calls) == 1 else None,
+                               healthy=lambda: True, probe_port=40000, dns_lab_port=40001)
+
+    def monitor(*args):
+        if len(calls) == 1:
+            return "A Direct connection helper stopped"
+        direct._stop.set()
+        carrier.ensure_active(direct._stop)
+
+    monkeypatch.setattr(direct, "_connect_route", connect_route)
+    monkeypatch.setattr(direct, "_monitor", monitor)
+    monkeypatch.setattr(direct._carrier, "remember_verified", lambda *_: None)
+    monkeypatch.setattr(coordinator, "_network_key", lambda: "wifi")
+    monkeypatch.setattr(coordinator, "NetworkNotifications", lambda *_: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(coordinator, "WindowsProxy", lambda *_: SimpleNamespace(
+        bind_session=lambda *args, **kwargs: None, restore_session=lambda: None,
+    ))
+    direct._run(DirectOptions(vpn=False, system_proxy=False), DirectSettings())
+    assert calls == [None, excluded]
+    assert any(f"Direct carrier stopped: {detail}" in line for line in log)
 
 
 def test_settings_round_trip_excludes_unrecognized_values(tmp_path):
@@ -201,7 +353,8 @@ def test_dns_apply_rebuilds_the_existing_direct_session(tmp_path, monkeypatch):
         if status.phase == "connected":
             (rebuilt if len(calls) > 1 else ready).set()
 
-    def connect_route(_stack, settings, _options, _directory, socks, http, _paused, _allow):
+    def connect_route(_stack, settings, _options, _directory, socks, http, _paused, _allow, *, excluded_ip=None):
+        assert excluded_ip is None
         calls.append(settings)
         return SimpleNamespace(tun=None, carrier=None, healthy=lambda: True,
                                socks_port=socks, http_port=http, probe_port=40000,
@@ -263,6 +416,9 @@ def test_xray_and_tun_config_keep_requested_output_policy():
     assert {"direct-hello-oob", "direct-hello-record-sni", "direct-hello-record-small", "direct-udp-noise"} <= tags
     tun = build_tun_config(settings, 46501, "1.1.1.1", 1280, "only", ["selected.exe"], "mixed")
     assert tun["inbounds"][0]["interface_name"] == TUN_INTERFACE
+    assert tun["inbounds"][0]["route_address"] == [
+        "0.0.0.0/1", "128.0.0.0/1", "::/0", "1.1.1.1/32", "8.8.8.8/32", "9.9.9.9/32",
+    ]
     assert tun["route"]["rules"][2]["invert"]
     assert "selected.exe" in tun["route"]["rules"][2]["process_name"]
     assert tun["route"]["rules"][3]["action"] == "hijack-dns"
@@ -282,7 +438,7 @@ def test_stop_waits_for_cleanup_and_suppresses_stale_connected(tmp_path, monkeyp
         def close(self):
             pass
 
-    def pending(stack, *args):
+    def pending(stack, *args, **kwargs):
         stack.callback(cleaned.set)
         started.set()
         direct._stop.wait(2)
