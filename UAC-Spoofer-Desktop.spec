@@ -50,7 +50,7 @@ a = Analysis(
     runtime_hooks=[],
     excludes=[
         'tkinter', 'kivy', 'kivymd', 'pygame', 'arcade', 'playwright',
-        'numpy', 'matplotlib', 'IPython', 'pytest', 'PIL', 'cryptography',
+        'numpy', 'matplotlib', 'IPython', 'pytest', 'PIL',
         'bcrypt', 'pygments', 'jedi',
     ],
     noarchive=False,

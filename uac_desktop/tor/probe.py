@@ -1,13 +1,25 @@
 """Verification probes and real GeoIP country detection for UAC Tor."""
 from __future__ import annotations
 
+import json
+import threading
 import time
 from dataclasses import dataclass
+from ipaddress import ip_address
 
+import dns.exception
+import dns.message
+import dns.query
+import dns.rcode
+import dns.rdatatype
 import requests
+from urllib3 import HTTPSConnectionPool, Timeout
+from urllib3.exceptions import HTTPError
 
 _INVALID_CODES = frozenset({"", "XX", "T1", "??", "A1", "A2"})
 _HEADERS = {"User-Agent": "Mozilla/5.0 UAC-Tor/1.0", "Connection": "close"}
+TOR_CHECK_HOST = "check.torproject.org"
+_TOR_CHECK_PATH = "/api/ip"
 _GEOIP_URLS = (
     "https://ipwho.is/{ip}",
     "https://ipapi.co/{ip}/json/",
@@ -34,7 +46,9 @@ def _valid_cc(value: str) -> str:
 def _probe_torproject(session: requests.Session, proxies: dict[str, str], timeout: float) -> tuple[str, bool, int, str]:
     try:
         started = time.perf_counter()
-        resp = session.get("https://check.torproject.org/api/ip", proxies=proxies, timeout=timeout, headers=_HEADERS)
+        resp = session.get(
+            f"https://{TOR_CHECK_HOST}{_TOR_CHECK_PATH}", proxies=proxies, timeout=timeout, headers=_HEADERS
+        )
         if resp.ok:
             data = resp.json()
             ip = str(data.get("IP", "") or "").strip()
@@ -119,6 +133,54 @@ def verify_tor_exit(socks_port: int, *, control=None, timeout: float = 14.0) -> 
         )
     finally:
         session.close()
+
+
+def verify_tun(source_ip: str, dns_server: str, cancel: threading.Event) -> tuple[bool, str]:
+    """Prove that DNS and HTTPS work using the TUN address as the socket source."""
+    if cancel.is_set():
+        return False, "cancelled"
+    query = dns.message.make_query(TOR_CHECK_HOST, dns.rdatatype.A)
+    try:
+        answer = dns.query.udp(query, dns_server, source=source_ip, timeout=4.0)
+    except (OSError, dns.exception.DNSException) as exc:
+        return False, f"TUN DNS: {type(exc).__name__}"
+    if answer.rcode() != dns.rcode.NOERROR:
+        return False, f"TUN DNS: {dns.rcode.to_text(answer.rcode())}"
+    addresses = [
+        item.address
+        for rrset in answer.answer if rrset.rdtype == dns.rdatatype.A
+        for item in rrset if ip_address(item.address).is_global
+    ]
+    if not addresses:
+        return False, "TUN DNS did not return a public IPv4 address"
+
+    detail = "TUN HTTPS probe failed"
+    for address in addresses[:2]:
+        if cancel.is_set():
+            return False, "cancelled"
+        try:
+            with HTTPSConnectionPool(
+                address, server_hostname=TOR_CHECK_HOST, assert_hostname=TOR_CHECK_HOST,
+                source_address=(source_ip, 0), cert_reqs="CERT_REQUIRED",
+                ca_certs=requests.certs.where(), timeout=Timeout(total=8.0), retries=False,
+            ) as pool:
+                response = pool.request(
+                    "GET", _TOR_CHECK_PATH, redirect=False, headers={**_HEADERS, "Host": TOR_CHECK_HOST},
+                )
+                if cancel.is_set():
+                    return False, "cancelled"
+                if response.status != 200:
+                    detail = f"TUN HTTPS: HTTP {response.status}"
+                    continue
+                data = json.loads(response.data)
+                if not isinstance(data, dict) or data.get("IsTor") is not True:
+                    return False, "TUN HTTPS reached the internet outside Tor"
+                if ip_address(data.get("IP", "")).is_global:
+                    return True, "TUN DNS, HTTPS and Tor exit verified"
+                detail = "TUN HTTPS did not return a valid Tor exit IP"
+        except (OSError, ValueError, HTTPError) as exc:
+            detail = f"TUN HTTPS: {type(exc).__name__}"
+    return False, detail
 
 
 def verify_http_proxy(http_port: int, timeout: float = 10.0) -> tuple[bool, str]:

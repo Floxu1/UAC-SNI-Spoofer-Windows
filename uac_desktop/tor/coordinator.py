@@ -23,7 +23,7 @@ from .bridges import (
     rank_reachable_bridges,
 )
 from .config import build_torrc, find_pt_binary
-from .output import SingBoxRunner, require_admin, start_tor_mixed_proxy, start_tor_tun
+from .output import SingBoxRunner, TorOutputError, require_admin, start_tor_mixed_proxy, start_tor_tun
 from .probe import quick_tor_ping, verify_http_proxy, verify_tor_exit
 from .pt_proxy import TorBridgeProxy
 from .runner import TorControlClient, TorProcess
@@ -288,11 +288,15 @@ class TorCoordinator:
     ) -> tuple[int, int, SingBoxRunner | None, SingBoxRunner | None]:
         socks_port, http_port, _control_port, dns_port = ports
         if options.vpn:
-            tun_runner = start_tor_tun(
-                work_dir, settings, socks_port=socks_port, dns_port=dns_port,
-                processes=options.processes, uplink_mtu=_physical_uplink_mtu(),
-                cancel=self._stop, log=self._log, privacy=options.privacy, proxy_port=0,
-            )
+            try:
+                tun_runner = start_tor_tun(
+                    work_dir, settings, socks_port=socks_port, dns_port=dns_port,
+                    processes=options.processes, uplink_mtu=_physical_uplink_mtu(),
+                    cancel=self._stop, log=self._log, privacy=options.privacy, proxy_port=0,
+                )
+            except TorOutputError:
+                self._check_stop()
+                raise
             active.callback(tun_runner.close)
             return socks_port, http_port, tun_runner, None
 

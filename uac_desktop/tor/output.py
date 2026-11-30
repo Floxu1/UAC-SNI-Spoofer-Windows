@@ -19,12 +19,14 @@ from ..pow.routing import PRIVATE_NETWORKS, add_tun_proxy_listener, apply_rules,
 from ..pow.tun_guard import KillOnCloseJob, effective_mtu
 from ..proxy_ports import listener_pid
 from .binaries import CONJURE_EXE, LYREBIRD_EXE, SNOWFLAKE_EXE, TOR_EXE
+from .probe import TOR_CHECK_HOST, verify_tun
 from .store import TorSettings
 
 SINGBOX_EXE = "sing-box.exe"
 TOR_HELPERS = (TOR_EXE, LYREBIRD_EXE, SNOWFLAKE_EXE, CONJURE_EXE, Path(sys.executable).name)
 TOR_TUN_INTERFACE = "UAC-Spoofer Tor"
 TOR_TUN_IPV4 = "172.21.0.1"  # NOSONAR dedicated RFC1918 local TUN interface
+TOR_TUN_DNS_IPV4 = "172.21.0.2"  # NOSONAR virtual DNS peer on the TUN subnet
 TOR_TUN_IPV6 = "fdfe:dcba:9878::1"  # NOSONAR dedicated ULA local TUN interface
 _TOR_ONION_CIDR = "10.192.0.0/10"  # NOSONAR Tor VirtualAddrNetworkIPv4
 _ROUTE_PROBE_IP = "1.1.1.1"  # NOSONAR local route table lookup only
@@ -157,10 +159,18 @@ def build_tor_tun_config(
     cfg["dns"]["strategy"] = "ipv4_only"
 
     rules = cfg["route"]["rules"]
-    rules.insert(0, {"ip_cidr": [_TOR_ONION_CIDR], "action": "route", "outbound": "proxy"})
+    # These probes must traverse the TUN even though the bridge helper also runs in this process.
+    rules[:0] = [
+        {"process_path": [sys.executable], "ip_cidr": [f"{TOR_TUN_DNS_IPV4}/32"],
+         "network": "udp", "port": 53, "action": "hijack-dns"},
+        {"process_path": [sys.executable], "domain": [TOR_CHECK_HOST], "network": "tcp",
+         "port": 443, "action": "route", "outbound": "proxy"},
+        {"ip_cidr": [_TOR_ONION_CIDR], "action": "route", "outbound": "proxy"},
+    ]
     selected = _filter_user_processes(processes)
     if settings.routing_mode == "bypass" and selected:
-        rules.insert(3, {"process_name": selected, "action": "route", "outbound": "direct"})
+        dns_rule_index = next(i for i, rule in enumerate(rules) if rule == {"port": 53, "action": "hijack-dns"})
+        rules.insert(dns_rule_index + 1, {"process_name": selected, "action": "route", "outbound": "direct"})
 
     effective = privacy.for_tor(settings) if privacy is not None else settings
     effective = replace(effective, ipv6_block=True, quic_block=True)
@@ -279,17 +289,25 @@ def start_tor_tun(
         )
         path.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
         runner = SingBoxRunner([str(binary), "run", "-c", str(path)], directory, log)
-        ok = False
+        verified = False
         try:
             deadline = time.monotonic() + 8.0
+            last_error = "Tor TUN startup timed out"
             while runner.running() and time.monotonic() < deadline and not cancel.is_set():
                 if _routes_through_tor_tun():
-                    ok = True
-                    return runner
+                    ok, last_error = verify_tun(TOR_TUN_IPV4, TOR_TUN_DNS_IPV4, cancel)
+                    if ok and runner.running() and not cancel.is_set():
+                        verified = True
+                        log(last_error)
+                        return runner
+                    break
                 cancel.wait(0.2)
-            last_error = runner.last_line or "Tor TUN startup timed out"
+            if not runner.running():
+                last_error = runner.last_line or "Tor TUN helper exited"
             log(f"Tor TUN {kind}/{mtu} failed: {last_error}")
         finally:
-            if not ok:
+            if not verified:
                 runner.close()
+        if cancel.is_set():
+            raise TorOutputError("cancelled")
     raise TorOutputError(f"Tor TUN could not start: {last_error}")

@@ -15,9 +15,10 @@ from typing import Callable
 from urllib.parse import urljoin
 
 import requests
+from pgpy import PGPKey, PGPSignature
 
 from ..install_type import InstallType, current_installation, pe_architecture
-from ..paths import BIN, DATA_DIR
+from ..paths import ASSETS, BIN, DATA_DIR
 
 LogFn = Callable[[str], None]
 
@@ -30,6 +31,8 @@ PT_CONFIG_JSON = "pt_config.json"
 
 _RELEASES_JSON = "https://aus1.torproject.org/torbrowser/update_3/release/downloads.json"
 _DIST_INDEX = "https://dist.torproject.org/torbrowser/"
+# https://support.torproject.org/tor-browser/getting-started/verifying-tor-browser/
+_RELEASE_KEY_FINGERPRINT = "EF6E286DDA85EA2A4BA7DE684E2C6E8793298290"
 _MAX_ARCHIVE_BYTES = 80 * 1024 * 1024
 _MAX_MEMBER_BYTES = 50 * 1024 * 1024
 _BYPASS_METHODS = (
@@ -203,6 +206,21 @@ def _parse_sha256_manifest(manifest_text: str, archive_name: str) -> str:
     return ""
 
 
+def _verify_manifest_signature(manifest: bytes, signature_blob: bytes) -> None:
+    key, _ = PGPKey.from_blob((ASSETS / "tor-release-signing.asc").read_bytes())
+    signature = PGPSignature.from_blob(signature_blob)
+    # Use the key shipped with the application, independent of the download server.
+    signer = key.subkeys.get(signature.signer, key)
+    if (
+        key.fingerprint != _RELEASE_KEY_FINGERPRINT
+        or key.is_expired
+        or signer.is_expired
+        or signature.is_expired
+        or not key.verify(manifest, signature)
+    ):
+        raise RuntimeError("Tor checksum manifest has no valid Tor Project signature")
+
+
 def verify_archive_sha256(
     version: str,
     archive_name: str,
@@ -212,9 +230,11 @@ def verify_archive_sha256(
     cancel: threading.Event | None = None,
     log: LogFn | None = None,
 ) -> str:
-    """Verify full archive SHA-256 digest against official Tor Project sha256sums-signed-build.txt."""
+    """Verify the Tor Project signature before trusting the archive checksum."""
     manifest_url = f"{_DIST_INDEX}{version}/sha256sums-signed-build.txt"
     manifest_bytes = _download_bytes(manifest_url, proxy=proxy, timeout=25.0, cancel=cancel, log=log)
+    signature = _download_bytes(manifest_url + ".asc", proxy=proxy, timeout=25.0, cancel=cancel, log=log)
+    _verify_manifest_signature(manifest_bytes, signature)
     expected = _parse_sha256_manifest(manifest_bytes.decode("utf-8", errors="replace"), archive_name)
     if not expected:
         raise RuntimeError(f"Checksum entry for {archive_name} was not found in sha256sums-signed-build.txt")
@@ -279,7 +299,7 @@ def install_tor_bundle(
     log(f"Tor core: downloading Tor Expert Bundle {version}")
     raw = _download_bytes(url, proxy=proxy, timeout=90.0, cancel=cancel, log=log)
     digest = verify_archive_sha256(version, archive_name, raw, proxy=proxy, cancel=cancel, log=log)
-    log(f"Tor core: SHA-256 verified ({digest[:16]}...)")
+    log(f"Tor core: signature and SHA-256 verified ({digest[:16]}...)")
 
     with tempfile.TemporaryDirectory(prefix="tor-dl-", dir=dest) as stage_str:
         stage = Path(stage_str)
@@ -314,8 +334,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     target = (BIN / "tor").resolve() if args.bundled else writable_tor_bin_dir()
-    if not args.force and (target / TOR_EXE).is_file() and (target / LYREBIRD_EXE).is_file():
-        print(f"[TOR] Verified existing binaries in {target}")
+    if not args.bundled and not args.force and tor_binaries_ready():
+        print(f"[TOR] Found existing binaries at {find_tor_asset(TOR_EXE)}")
         return 0
     try:
         install_tor_bundle(target, proxy=args.proxy, log=print)
