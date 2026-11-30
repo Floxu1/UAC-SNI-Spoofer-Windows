@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 import socket
@@ -18,6 +19,7 @@ from .store import DirectSettings, DirectStore, STARTUP_BUDGET, VerifiedProfile,
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _BUDGET_EXPIRED = "Direct carrier startup budget expired"
 _SELECTED = re.compile(r"Direct IP (\S+) (?:known|range) selected(?: \d+)?$")
+_STALE_TUNNEL = "wireguard tunnel stale: no valid data from peer"
 
 
 class CarrierError(RuntimeError):
@@ -125,6 +127,22 @@ class NativeAttempt:
 
     def running(self) -> bool:
         return self._process.poll() is None
+
+    def stopped_detail(self) -> str:
+        code = self._process.poll()
+        if code is None:
+            return ""
+        self._reader.join(timeout=0.5)
+        return self._failure or f"Direct native helper exited (code {code})"
+
+    def stale_peer(self, detail: str) -> str | None:
+        if _STALE_TUNNEL not in detail.lower() or not self.selected_peer:
+            return None
+        host, _, _port = self.selected_peer.rpartition(":")
+        try:
+            return str(ipaddress.ip_address(host.strip("[]")))
+        except ValueError:
+            return None
 
     def wait_ready(self, cancel: threading.Event, budget: float) -> None:
         deadline = time.monotonic() + budget

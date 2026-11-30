@@ -19,6 +19,12 @@ if (-not $UsePreparedEngines) {
     & .\install-engine.ps1
 }
 
+Write-Host "Preparing and verifying Tor Expert Bundle..."
+python -c "from uac_desktop.tor.binaries import main; raise SystemExit(main())" --bundled
+if ($LASTEXITCODE -ne 0) {
+    throw 'Tor Expert Bundle preparation failed.'
+}
+
 $distDir = Join-Path ([IO.Path]::GetFullPath($DistRoot)) 'UAC-Spoofer-Desktop'
 Write-Host "Building application..."
 python -m PyInstaller `
