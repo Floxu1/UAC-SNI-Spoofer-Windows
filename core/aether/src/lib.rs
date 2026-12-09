@@ -51,7 +51,7 @@ mod zerotrust;
 mod app;
 
 pub use app::{
-    initialize, prepare, run_cli, start, EndpointDiscovery, IpScan, MasqueTransport, Protocol,
+    initialize, prepare, run_cli, run_sni_probe, start, EndpointDiscovery, IpScan, MasqueTransport, Protocol,
     ScanMode, StartOptions, TlsCurvePreset, TunnelAddresses,
 };
 pub use platform::{set_socket_protector, SocketProtector};

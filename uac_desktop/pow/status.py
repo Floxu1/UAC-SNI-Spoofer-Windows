@@ -87,6 +87,10 @@ def stage_line(message: str) -> str | None:
         return "Key " + text[len("Key:") :].strip()
     if text.startswith("Cert:"):
         return "Cert " + text[len("Cert:") :].strip()
+    if text.startswith(("Checking saved MASQUE H2", "Scanning MASQUE H2 gateways",
+                        "Starting MASQUE H2 tunnel", "MASQUE H2 startup failed",
+                        "MASQUE H2 ready with SNI", "Aether failed:")):
+        return text
     if text.startswith("Clean HTTP/2 list:"):
         return text
     if text.startswith("Clean HTTP/2 list is empty. Starting"):

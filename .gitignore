@@ -23,7 +23,6 @@ github_release_stage/
 /dist-*/
 
 qa_artifacts*/
-codex_backups/
 nav_alignment_probe.png
 *.bak
 *.bak-*

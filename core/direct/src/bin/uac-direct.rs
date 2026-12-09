@@ -48,6 +48,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             );
             return Ok(());
         }
+        Some(flag) if flag == "--sni-probe" && args.next().is_none() => {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(route_support::run_sni_probe())?;
+            return Ok(());
+        }
         Some(flag) if flag == "--config" => {}
         _ => return Err("usage: uac-direct --config FILE [--control-stdin]".into()),
     }

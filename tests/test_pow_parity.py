@@ -158,3 +158,41 @@ def test_proxy_only_pause_leaves_vpn_path_work_intact(tmp_path, monkeypatch):
     assert not coordinator.paused
     assert status.snapshot().phase == PowPhase.CONNECTED
     assert coordinator._path_cancel is original_cancel and not original_cancel.is_set()
+
+
+def test_aether_exit_detail_uses_current_native_failure():
+    import io
+
+    class Child:
+        def __init__(self, detail):
+            self.stderr = io.StringIO(
+                'AETHER_EVENT {"type":"status","status":"failed","detail":"'
+                + detail + '"}\n'
+            )
+
+        def poll(self):
+            return 1
+
+    process = AetherProcess()
+    current = Child("tunnel failed before validation")
+    process._process = current
+    process._drain(Child("previous process"))
+    process._drain(current)
+    process._deliver("unrelated log after failure")
+    assert process.exit_detail() == "exit code 1; last: tunnel failed before validation"
+
+
+def test_final_core_log_is_flushed_and_the_h2_failure_reaches_live_logs(tmp_path):
+    from uac_desktop.pow.runner import follow_core_log
+    from uac_desktop.pow.status import stage_line
+
+    log = tmp_path / "aether-core.log"
+    old = "19:26:10  Previous session\n"
+    detail = "MASQUE H2 startup failed via 192.0.2.1:443 with SNI chatgpt.com after 8.0s: TLS failed"
+    log.write_bytes((old + "19:27:00  " + detail + "\n").encode())
+    stop = threading.Event()
+    stop.set()
+    captured = []
+    follow_core_log(log, stop, captured.append, len(old))
+    assert captured == [detail]
+    assert stage_line(captured[0]) == detail

@@ -24,6 +24,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QSignalBlocker, QSize, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
+    QApplication,
     QButtonGroup,
     QComboBox,
     QDialog,
@@ -314,7 +315,8 @@ class PowCountryPicker(QDialog):
     """Searchable exit picker shared by PoW and Direct."""
 
     def __init__(self, window, selected: str = "", remembered: str | None = None,
-                 *, countries: dict[str, str] | None = None, nearby: bool = True) -> None:
+                 *, countries: dict[str, str] | None = None, nearby: bool = True,
+                 personal_store: PowStore | None = None) -> None:
         from uac_desktop.ui import country_flag_icon, cyber_icon
 
         super().__init__(window)
@@ -344,6 +346,10 @@ class PowCountryPicker(QDialog):
         self.search.textChanged.connect(self._filter)
         self.search.returnPressed.connect(self._choose_first_visible)
         body.addWidget(self.search)
+        if personal_store is not None:
+            personal = QPushButton(window.tr("افزودن کانفیگ سایفون", "Add Psiphon config"))
+            personal.clicked.connect(lambda: self._choose_personal(window, personal_store))
+            body.addWidget(personal)
         self.list = QListWidget()
         self.list.setObjectName("powCountryList")
         self.list.setIconSize(QSize(30, 20))
@@ -397,6 +403,56 @@ class PowCountryPicker(QDialog):
     def _choose(self, item: QListWidgetItem) -> None:
         self.selected_code = str(item.data(Qt.UserRole) or "")
         self.accept()
+
+    def _choose_personal(self, window, store: PowStore) -> None:
+        from .pow.personal_psiphon import MAX_CONFIG_BYTES, parse_personal_config
+
+        title = window.tr("کانفیگ شخصی سایفون", "Personal Psiphon config")
+        choice = QDialog(self)
+        choice.setWindowTitle(title)
+        layout = QVBoxLayout(choice)
+        message = QLabel(window.tr(
+            "کانفیگ JSON را وارد کنید. برای استفاده، دوباره متصل شوید.",
+            "Import a JSON config. Reconnect to use it.",
+        ))
+        message.setWordWrap(True)
+        layout.addWidget(message)
+
+        def select(source: str) -> None:
+            try:
+                config = None
+                if source == "file":
+                    path, _ = QFileDialog.getOpenFileName(choice, title, "", "JSON (*.json);;All files (*)")
+                    if not path:
+                        return
+                    with Path(path).open("rb") as stream:
+                        raw = stream.read(MAX_CONFIG_BYTES + 1)
+                    if len(raw) > MAX_CONFIG_BYTES:
+                        raise ValueError("File too large")
+                    config = parse_personal_config(raw.decode("utf-8-sig"))
+                elif source == "clipboard":
+                    config = parse_personal_config(QApplication.clipboard().text())
+                store.select_personal_psiphon(True, config)
+            except (OSError, ValueError):
+                message.setText(window.tr(
+                    "کانفیگ خوانده یا ذخیره نشد. یک فایل JSON سایفون با آدرس سرور معتبر وارد کنید.",
+                    "Could not import the config. Use a Psiphon JSON file with a valid target server entry.",
+                ))
+                return
+            choice.accept()
+            self.accept()
+
+        actions = [
+            ("clipboard", "از کلیپ‌بورد", "From clipboard"),
+            ("file", "انتخاب فایل", "Select file"),
+        ]
+        if store.personal_psiphon(active_only=False):
+            actions.append(("saved", "استفاده از کانفیگ ذخیره‌شده", "Use saved config"))
+        for source, fa, en in actions:
+            button = QPushButton(window.tr(fa, en))
+            button.clicked.connect(lambda checked=False, source=source: select(source))
+            layout.addWidget(button)
+        choice.exec()
 
 
 class PowController:

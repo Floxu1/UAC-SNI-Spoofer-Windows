@@ -20,6 +20,8 @@ import json
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+from ..sni_catalog import DEFAULT_H2_SNI, normalize_sni
+
 # ---------------------------------------------------------------------------
 # Ports
 # ---------------------------------------------------------------------------
@@ -306,6 +308,7 @@ def auto_bias_region(
 @dataclass
 class PowSettings:
     exit_country_code: str = ""
+    masque_h2_sni: str = DEFAULT_H2_SNI
     outer_transport: str = OUTER_AUTO
     obfuscation_profile: str = "balanced"
     h2_fragmentation: bool = True
@@ -352,6 +355,7 @@ class PowSettings:
         from .regions import normalize_region
 
         country = normalize_region(self.exit_country_code)
+        sni = self.masque_h2_sni.strip().lower()
         transport = (self.outer_transport or "").strip().lower() or OUTER_AUTO
         obfuscation = (self.obfuscation_profile or "").strip().lower() or "balanced"
         firewall = (self.firewall_profile or "").strip().lower()
@@ -360,6 +364,7 @@ class PowSettings:
         exit_mode = _choice(self.exit_mode, EXIT_MODES, EXIT_CHAIN if self.chain_psiphon else EXIT_WARP)
         return PowSettings(
             exit_country_code=country,
+            masque_h2_sni="auto" if sni == "auto" else normalize_sni(sni) or DEFAULT_H2_SNI,
             outer_transport=transport if (transport == OUTER_AUTO or transport in OUTER_LADDER) else OUTER_AUTO,
             obfuscation_profile=obfuscation if obfuscation in OBFUSCATION_PROFILES else "balanced",
             h2_fragmentation=bool(self.h2_fragmentation),
@@ -715,6 +720,8 @@ def chain_outer_json(
         "api_relay": ",".join(relay_urls(data_dir)),
         "gateway": False,
     }
+    if protocol == "masque" and transport == "h2":
+        payload["pow_h2_sni"] = settings.masque_h2_sni
     return json.dumps(payload)
 
 

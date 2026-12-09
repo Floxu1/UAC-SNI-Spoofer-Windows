@@ -67,8 +67,8 @@ def _msi_property(msi, product: str, name: str) -> str:
     return output.value
 
 
-def registered_msi(executable: Path) -> str | None:
-    """Return the version of the MSI product that owns this exact executable."""
+def registered_msi_product(executable: Path) -> tuple[str, str] | None:
+    """Return the product code and version that own this exact executable."""
     msi = ctypes.WinDLL("msi.dll")
     for index in range(256):
         product = ctypes.create_unicode_buffer(39)
@@ -81,8 +81,13 @@ def registered_msi(executable: Path) -> str | None:
         size = ctypes.c_uint(len(path))
         state = msi.MsiGetComponentPathW(product.value, APP_COMPONENT, path, ctypes.byref(size))
         if state == 3 and Path(path.value).resolve() == executable.resolve():  # INSTALLSTATE_LOCAL
-            return _msi_property(msi, product.value, "VersionString")
+            return product.value, _msi_property(msi, product.value, "VersionString")
     raise OSError("Too many related Windows Installer products")
+
+
+def registered_msi(executable: Path) -> str | None:
+    product = registered_msi_product(executable)
+    return product[1] if product else None
 
 
 def detect_distribution(executable: Path, version: str) -> Installation:

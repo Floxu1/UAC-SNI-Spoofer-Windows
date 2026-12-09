@@ -54,6 +54,117 @@ def test_selects_only_the_matching_verified_asset(kind, asset_name):
         updater.select_asset(replace(info, repo_url="https://github.com/fork/UAC"), install)
 
 
+def test_prefers_only_a_smaller_verified_patch_for_the_exact_msi_version():
+    installation = Installation(InstallType.MSI, Path(APP_EXE), "1.1.2", "x64")
+    patch = _asset("UAC-Spoofer-Windows-1.1.2-to-1.2.0.msp", b"delta")
+    full = _asset(MSI_ASSET, b"full package")
+    portable = _asset(PORTABLE_ASSET)
+    info = _release(patch, full, portable)
+    assert updater.select_asset(info, installation) == patch
+    assert updater.select_asset(info, installation, allow_patch=False) == full
+    assert updater.select_asset(info, replace(installation, kind=InstallType.PORTABLE)) == portable
+    assert updater.select_asset(info, replace(installation, version="1.1.3")) == full
+    assert updater.select_asset(_release(replace(patch, digest=""), full), installation) == full
+    assert updater.select_asset(_release(replace(patch, size=full.size), full), installation) == full
+
+
+@pytest.mark.parametrize("failure", [None, ValueError, updater.UpdateCancelled])
+def test_prepare_update_only_falls_back_when_patch_is_invalid(monkeypatch, tmp_path, failure):
+    installation = Installation(InstallType.MSI, tmp_path / APP_EXE, "1.1.2", "x64")
+    patch = _asset("UAC-Spoofer-Windows-1.1.2-to-1.2.0.msp", b"delta")
+    full = _asset(MSI_ASSET, b"full package")
+    calls = []
+
+    def download(asset, path, *_):
+        calls.append(asset)
+        path.write_bytes(b"fixture")
+
+    def validate(update):
+        if update.is_patch and failure:
+            raise failure("fixture")
+
+    monkeypatch.setattr(updater, "check_latest_release", lambda *_: _release(patch, full))
+    monkeypatch.setattr(updater, "_program_files", lambda: tmp_path)
+    monkeypatch.setattr(updater, "_download", download)
+    monkeypatch.setattr(updater, "_validate_package", validate)
+    if failure is updater.UpdateCancelled:
+        with pytest.raises(updater.UpdateCancelled):
+            updater.prepare_update(installation, threading.Event(), lambda *_: None)
+        assert calls == [patch]
+        assert not list(tmp_path.iterdir())
+    else:
+        update = updater.prepare_update(installation, threading.Event(), lambda *_: None)
+        assert calls == ([patch, full] if failure else [patch])
+        assert update.is_patch == (not failure)
+        assert update.package.exists()
+        assert len(list(update.stage.iterdir())) == 1
+
+
+def test_patch_requires_exact_product_versions_and_windows_installer_approval(monkeypatch, tmp_path):
+    product = "{69B3C541-5445-42EE-AF70-DA949438AFA3}"
+    installation = Installation(InstallType.MSI, tmp_path / APP_EXE, "1.1.2", "x64")
+    update = updater.PreparedUpdate(tmp_path, installation, "1.2.0", 0, "", True)
+    xml = f"""<MsiPatch xmlns="http://www.microsoft.com/msi/patch_applicability.xsd">
+    <TargetProduct><TargetProductCode>{product}</TargetProductCode><TargetVersion>1.1.2</TargetVersion>
+    <UpdatedVersion>1.2.0</UpdatedVersion><UpgradeCode>{install_type.UPGRADE_CODE}</UpgradeCode>
+    </TargetProduct></MsiPatch>"""
+    patch_calls = []
+    sequence_status = 0
+
+    def extract(path, flags, output, size):
+        assert path == str(update.package)
+        if output is None:
+            size._obj.value = len(xml)
+        else:
+            output.value = xml
+        return 0
+
+    def sequence(code, user, context, count, entry):
+        patch_calls.append((code, user, context, count))
+        entry._obj.status = sequence_status
+        return 0
+
+    monkeypatch.setattr(updater, "registered_msi_product", lambda _: (product, "1.1.2"))
+    monkeypatch.setattr(updater.ctypes, "WinDLL", lambda _: SimpleNamespace(
+        MsiExtractPatchXMLDataW=extract, MsiDeterminePatchSequenceW=sequence,
+    ))
+    assert updater._validate_package(update) == product
+    assert patch_calls == [(product, None, 4, 1)]
+    with pytest.raises(ValueError, match="destination version"):
+        updater._validate_package(replace(update, version="1.2.1"))
+    assert len(patch_calls) == 1
+    sequence_status = 1642
+    with pytest.raises(ValueError, match="cannot be applied"):
+        updater._validate_package(update)
+    with pytest.raises(ValueError, match="requires|require"):
+        updater._validate_package(replace(update, installation=replace(installation, kind=InstallType.PORTABLE)))
+
+
+def test_msi_patch_runs_against_validated_product_and_requires_new_version(monkeypatch, tmp_path):
+    installation = Installation(InstallType.MSI, tmp_path / APP_EXE, "1.1.2", "x64")
+    update = updater.PreparedUpdate(tmp_path, installation, "1.2.0", 0, "", True)
+    calls = []
+
+    def system_directory(buffer, _length):
+        buffer.value = r"C:\Windows\System32"
+        return len(buffer.value)
+
+    monkeypatch.setattr(updater.ctypes, "windll", SimpleNamespace(
+        kernel32=SimpleNamespace(GetSystemDirectoryW=system_directory),
+    ))
+    monkeypatch.setattr(updater.subprocess, "run",
+                        lambda args, **_: calls.append(args) or SimpleNamespace(returncode=0))
+    monkeypatch.setattr(updater, "_relaunch", lambda executable: calls.append(executable))
+    monkeypatch.setattr(updater, "registered_msi", lambda _: "1.2.0")
+    assert updater._apply_msi(update, "product")
+    assert calls[0][1:5] == ["/p", str(update.package), "/n", "product"]
+    assert calls[1] == installation.executable
+
+    monkeypatch.setattr(updater, "registered_msi", lambda _: installation.version)
+    with pytest.raises(OSError, match="did not complete"):
+        updater._apply_msi(update, "product")
+
+
 def test_distribution_requires_installer_registration_or_portable_identity(tmp_path, monkeypatch):
     exe = tmp_path / APP_EXE
     exe.write_bytes(_exe())

@@ -120,6 +120,9 @@ struct NativeStartOptions {
     endpoint_cache_path: Option<String>,
     endpoint_discovery: String,
     masque_transport: String,
+    pow_h2_sni: Option<String>,
+    #[cfg(feature = "direct-support")]
+    direct_h2_sni: Option<String>,
     tls_curve_preset: String,
     wireguard_data_check: bool,
     log_level: Option<String>,
@@ -184,6 +187,9 @@ impl Default for NativeStartOptions {
             endpoint_cache_path: None,
             endpoint_discovery: "cache".into(),
             masque_transport: "h3".into(),
+            pow_h2_sni: None,
+            #[cfg(feature = "direct-support")]
+            direct_h2_sni: None,
             tls_curve_preset: "chrome".into(),
             wireguard_data_check: true,
             log_level: None,
@@ -237,6 +243,7 @@ impl TryFrom<NativeStartOptions> for StartOptions {
         #[cfg(feature = "direct-support")]
         {
             options.direct_retry_skip_ip = value.direct_retry_skip_ip;
+            options.direct_h2_sni = value.direct_h2_sni.as_deref().map(crate::app::normalize_h2_sni).transpose()?;
         }
         options.scan_mode = ScanMode::parse(&value.scan_mode);
         options.ip_scan = IpScan::parse(&value.ip_scan);
@@ -250,6 +257,11 @@ impl TryFrom<NativeStartOptions> for StartOptions {
             .filter(|path| !path.trim().is_empty());
         options.endpoint_discovery = EndpointDiscovery::parse(&value.endpoint_discovery);
         options.masque_transport = MasqueTransport::parse(&value.masque_transport);
+        if options.protocol == Protocol::Masque && options.masque_transport == MasqueTransport::H2 {
+            options.pow_h2_sni = value.pow_h2_sni.as_deref().map(|name| {
+                if name == "auto" { Ok(name.to_owned()) } else { crate::app::normalize_h2_sni(name) }
+            }).transpose()?;
+        }
         options.tls_curve_preset = TlsCurvePreset::parse(&value.tls_curve_preset);
         options.wireguard_data_check = value.wireguard_data_check;
         options.log_level = value.log_level.filter(|level| !level.trim().is_empty());

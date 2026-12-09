@@ -442,6 +442,7 @@ struct Strategy {
 #[derive(Clone)]
 pub struct MasqueProbe {
     pub sni: String,
+    pub h2_sni: Option<String>,
     pub authority: String,
     pub path: String,
     pub cert_pem: Arc<[u8]>,
@@ -489,6 +490,15 @@ pub fn note_probe_failure(error: &str) {
 }
 
 pub async fn hunt_best_gateway(probe: &MasqueProbe, mode: ScanMode) -> Result<ProbeResult> {
+    Ok(hunt_gateways(probe, mode, 1, &Default::default()).await?.remove(0))
+}
+
+pub(crate) async fn hunt_gateways(
+    probe: &MasqueProbe,
+    mode: ScanMode,
+    retain: usize,
+    excluded: &std::collections::HashSet<SocketAddr>,
+) -> Result<Vec<ProbeResult>> {
     reset_identity_rejections();
     let mut st = mode.strategy();
     st.concurrency = crate::sysprofile::cap_concurrency(st.concurrency);
@@ -522,13 +532,14 @@ pub async fn hunt_best_gateway(probe: &MasqueProbe, mode: ScanMode) -> Result<Pr
     let stream = futures::stream::iter(
         candidates
             .into_iter()
+            .filter(|&(ip, port)| !excluded.contains(&SocketAddr::new(ip, port)))
             .map(|(ip, port)| verify_one(probe, ip, port, timeout, ironclad)),
     )
     .buffer_unordered(st.concurrency);
     tokio::pin!(stream);
 
     let deadline = Instant::now() + st.overall_deadline;
-    let mut best: Option<ProbeResult> = None;
+    let mut ranked: Vec<ProbeResult> = Vec::new();
     let mut found = 0usize;
     let mut quiet_until: Option<Instant> = None;
 
@@ -539,7 +550,7 @@ pub async fn hunt_best_gateway(probe: &MasqueProbe, mode: ScanMode) -> Result<Pr
         };
         let remaining = effective.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            if best.is_some() {
+            if !ranked.is_empty() {
                 if quiet_until.is_some() {
                     log::info!("[+] no new gateways recently, finalizing selection");
                 } else {
@@ -556,7 +567,7 @@ pub async fn hunt_best_gateway(probe: &MasqueProbe, mode: ScanMode) -> Result<Pr
                 match item {
                     None => break,
                     Some(None) => {
-                        if best.is_none() && identity_rejections() >= 2 {
+                        if ranked.is_empty() && probe.h2_sni.is_none() && identity_rejections() >= 2 {
                             crate::ffi::record_log(
                                 "Certificate refused during the scan. Stopping this sweep to request a new certificate.",
                             );
@@ -566,23 +577,27 @@ pub async fn hunt_best_gateway(probe: &MasqueProbe, mode: ScanMode) -> Result<Pr
                     }
                     Some(Some(pr)) => {
                         log::info!("[+] candidate ok {}:{} rtt={:?}", pr.ip, pr.port, pr.rtt);
-                        if st.early_exit_first {
-                            return Ok(pr);
+                        ranked.push(pr);
+                        ranked.sort_by_key(|candidate| candidate.rtt);
+                        ranked.truncate(retain);
+                        if st.early_exit_first && retain == 1 {
+                            return Ok(ranked);
                         }
-                        best = Some(match best {
-                            Some(cur) if cur.rtt <= pr.rtt => cur,
-                            _ => pr,
-                        });
                         found += 1;
-                        if quiet_until.is_none() && !st.quiet_after_first.is_zero() {
-                            quiet_until = Some(Instant::now() + st.quiet_after_first);
+                        let quiet = if retain > 1 {
+                            if st.quiet_after_first.is_zero() { Duration::from_secs(2) } else { st.quiet_after_first }
+                        } else {
+                            st.quiet_after_first
+                        };
+                        if quiet_until.is_none() && !quiet.is_zero() {
+                            quiet_until = Some(Instant::now() + quiet);
                             log::info!(
                                 "[+] first gateway in {:?}; ranking for {:?}",
                                 pr.rtt,
-                                st.quiet_after_first
+                                quiet
                             );
                         }
-                        if st.target_successes > 0 && found >= st.target_successes {
+                        if st.target_successes > 0 && found >= st.target_successes.max(retain) {
                             log::info!(
                                 "[+] reached target of {} gateways, selecting best",
                                 st.target_successes
@@ -593,7 +608,7 @@ pub async fn hunt_best_gateway(probe: &MasqueProbe, mode: ScanMode) -> Result<Pr
                 }
             }
             _ = tokio::time::sleep(remaining) => {
-                if best.is_some() {
+                if !ranked.is_empty() {
                     if quiet_until.is_some() {
                         log::info!("[+] no new gateways recently, finalizing selection");
                     } else {
@@ -607,12 +622,10 @@ pub async fn hunt_best_gateway(probe: &MasqueProbe, mode: ScanMode) -> Result<Pr
         }
     }
 
-    match best {
-        Some(pr) => {
-            log::info!("[+] best gateway {}:{} rtt={:?}", pr.ip, pr.port, pr.rtt);
-            Ok(pr)
-        }
-        None => Err(AetherError::NoCleanEndpoint),
+    if ranked.is_empty() {
+        Err(AetherError::NoCleanEndpoint)
+    } else {
+        Ok(ranked)
     }
 }
 
@@ -647,7 +660,7 @@ async fn verify_one(
     timeout: Duration,
     ironclad: bool,
 ) -> Option<ProbeResult> {
-    if ironclad {
+    if ironclad && probe.h2_sni.is_none() {
         let params = crate::tunnelping::MasquePingParams {
             peer: SocketAddr::new(ip, port),
             sni: probe.sni.clone(),
@@ -682,9 +695,9 @@ async fn verify_one(
     };
     crate::ffi::record_log(format!("Scanning {ip}:{port} via {transport}"));
     if crate::masque_h2::enabled() {
-        let cfg = crate::masque_h2::H2TunnelConfig {
+        let mut cfg = crate::masque_h2::H2TunnelConfig {
             peer: SocketAddr::new(ip, port),
-            sni: crate::consts::L4_CONNECT_SNI.to_string(),
+            sni: probe.h2_sni.as_deref().unwrap_or(crate::consts::L4_CONNECT_SNI).to_owned(),
             authority: probe.authority.clone(),
             path: probe.path.clone(),
             cert_pem: probe.cert_pem.to_vec(),
@@ -694,6 +707,9 @@ async fn verify_one(
             pin_endpoint: false,
             expected_pins: Vec::new(),
         };
+        if probe.h2_sni.is_some() {
+            crate::app::authenticate_configured_h2(&mut cfg).await;
+        }
         return match crate::masque_h2::verify_h2(&cfg, timeout).await {
             Ok(rtt) => {
                 crate::ffi::record_log(format!("Accepted {ip}:{port} ({rtt:?})"));

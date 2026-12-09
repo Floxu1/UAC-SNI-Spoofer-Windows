@@ -10,6 +10,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from ..pow.regions import normalize_region
+from ..sni_catalog import DEFAULT_H2_SNI, normalize_sni
 from .resolvers import BUILTIN_RESOLVERS, parse_resolver, resolver_catalog
 
 STARTUP_BUDGET = {"turbo": 75, "balanced": 90, "thorough": 105}
@@ -51,6 +52,7 @@ class DirectSettings:
     scan_mode: str = "balanced"
     auto_select_dns: bool = True
     exit_country_code: str = ""
+    masque_h2_sni: str = DEFAULT_H2_SNI
     fragment_enabled: bool = False
     variant: str = "A"
     hello_lengths: str = "6,98,1"
@@ -104,6 +106,7 @@ class DirectSettings:
             values["connection_mode"] = defaults.connection_mode
         if values["routing_mode"] not in ("all", "bypass", "only"):
             values["routing_mode"] = defaults.routing_mode
+        values["masque_h2_sni"] = normalize_sni(values["masque_h2_sni"]) or DEFAULT_H2_SNI
         values["exit_country_code"] = normalize_region(values["exit_country_code"])
         values["variant"] = "B" if values["variant"] == "B" else "A"
         values["hello_lengths"] = ",".join(
@@ -194,11 +197,12 @@ class DirectStore:
     def _profile_path(self, source: str) -> Path:
         return self.directory / f"verified-{source}-h2.json"
 
-    def find_profile(self, network: str, excluded_ip: str | None = None) -> VerifiedProfile | None:
+    def find_profile(self, network: str, excluded_ip: str | None = None,
+                     *, sources=("direct", "pow")) -> VerifiedProfile | None:
         if not network:
             return None
         now = time.time()
-        for source in ("direct", "pow"):
+        for source in sources:
             value = read_json(self._profile_path(source))
             verified = value.get("verified_at")
             raw_peer = value.get("peer")

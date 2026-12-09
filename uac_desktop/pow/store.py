@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import (
+    DEFAULT_H2_SNI,
     DEFAULT_KEY_FETCH,
     KEY_ECH,
     KEY_FETCHES_RETIRED,
@@ -29,6 +30,7 @@ SETTINGS_FILENAME = "pow_settings.json"
 
 _KEY_MAP = (
     ("exit_country_code", "exit_country", ""),
+    ("masque_h2_sni", "masque_h2_sni", DEFAULT_H2_SNI),
     ("outer_transport", "outer_transport", OUTER_AUTO),
     ("obfuscation_profile", "obfuscation_profile", "balanced"),
     ("h2_fragmentation", "h2_fragmentation", False),
@@ -113,19 +115,20 @@ class PowStore:
                 pass
 
     # -- raw io -----------------------------------------------------------
-    def _read(self) -> dict[str, Any]:
+    def _read(self, path: Path | None = None) -> dict[str, Any]:
         try:
-            doc = json.loads(self._path.read_text(encoding="utf-8"))
+            doc = json.loads((path or self._path).read_text(encoding="utf-8"))
             return doc if isinstance(doc, dict) else {}
         except (OSError, ValueError):
             return {}
 
-    def _write(self) -> None:
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self._path.with_suffix(self._path.suffix + ".tmp")
+    def _write(self, path: Path | None = None, doc: dict | None = None) -> None:
+        path = path or self._path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(path.suffix + ".tmp")
         try:
-            tmp.write_text(json.dumps(self._doc, ensure_ascii=False, indent=2), encoding="utf-8")
-            tmp.replace(self._path)
+            tmp.write_text(json.dumps(self._doc if doc is None else doc, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(path)
         finally:
             try:
                 tmp.unlink(missing_ok=True)
@@ -133,6 +136,25 @@ class PowStore:
                 pass
 
     # -- settings ---------------------------------------------------------
+    def personal_psiphon(self, *, active_only: bool = True) -> dict:
+        from .personal_psiphon import parse_personal_config
+
+        with self._lock:
+            doc = self._read(self._path.with_name("pow_personal_psiphon.json"))
+            if active_only and doc.get("active") is not True:
+                return {}
+            try:
+                return parse_personal_config(json.dumps(doc.get("config")))
+            except ValueError:
+                return {}
+
+    def select_personal_psiphon(self, active: bool, config: dict | None = None) -> None:
+        with self._lock:
+            config = self.personal_psiphon(active_only=False) if config is None else config
+            if config:
+                self._write(self._path.with_name("pow_personal_psiphon.json"),
+                            {"active": active, "config": config})
+
     def saved_settings(self) -> dict:
         with self._lock:
             return self._doc.copy()

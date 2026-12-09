@@ -226,6 +226,7 @@ pub async fn run(options: StartOptions) -> Result<()> {
     ));
     let masque = &masque;
     let wireguard = &wireguard;
+    let sni = options.direct_h2_sni.as_deref();
     let probe = |(peer, source, ping): (SocketAddr, &'static str, Option<Duration>)| async move {
         let mut diagnostic = CandidateDiagnostic {
             peer,
@@ -236,7 +237,7 @@ pub async fn run(options: StartOptions) -> Result<()> {
             reason: "attempt_ended",
         };
         record_check(peer, source, "https");
-        let carrier = open_scan_carrier(masque, peer, Some(diagnostic.trace.clone()))
+        let carrier = open_scan_carrier(masque, peer, Some(diagnostic.trace.clone()), sni)
             .await
             .inspect_err(|error| {
                 diagnostic.failure(error);
@@ -346,6 +347,9 @@ pub async fn run(options: StartOptions) -> Result<()> {
         ));
     } else {
         record_check(peer, source, "selected");
+    }
+    if let Some(name) = sni {
+        record_log(format!("Direct WireGuard H2 ready with SNI {name}"));
     }
     remember_clean_h2(&options.config_path, peer);
     record_log(format!(

@@ -743,6 +743,40 @@ pub async fn verify_h2_extended(cfg: &H2TunnelConfig, timeout: Duration) -> Resu
     verify_h2_shape(cfg, timeout, true).await
 }
 
+async fn request_connect_ip(
+    cfg: &H2TunnelConfig,
+    extended: bool,
+) -> Result<(AbortOnDrop, h2::SendStream<Bytes>, http::Response<h2::RecvStream>, Duration)> {
+    let tls = connect_tls(cfg, None).await?;
+    let builder = h2_builder();
+    let (h2, connection) = builder.handshake(tls)
+        .await
+        .map_err(|e| AetherError::Masque(format!("h2 handshake: {e}")))?;
+    let driver = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let driver = AbortOnDrop(driver);
+    let mut h2 = h2
+        .ready()
+        .await
+        .map_err(|e| AetherError::Masque(format!("h2 ready: {e}")))?;
+    let req = build_connect_request_shape(cfg, extended)?;
+    let sent_at = Instant::now();
+    let (resp_fut, send_stream) = h2
+        .send_request(req, false)
+        .map_err(|e| AetherError::Masque(format!("send_request: {e}")))?;
+    let response = resp_fut
+        .await
+        .map_err(|e| AetherError::Masque(format!("await response: {e}")))?;
+    Ok((driver, send_stream, response, sent_at.elapsed()))
+}
+
+/// The response is measured from sending CONNECT to receiving its headers.
+pub(crate) async fn connect_ip_response(cfg: &H2TunnelConfig) -> Result<(u16, Duration)> {
+    let (_driver, _send, response, elapsed) = request_connect_ip(cfg, false).await?;
+    Ok((response.status().as_u16(), elapsed))
+}
+
 async fn verify_h2_shape(
     cfg: &H2TunnelConfig,
     timeout: Duration,
@@ -752,29 +786,10 @@ async fn verify_h2_shape(
     let data_check = data_check_enabled();
 
     let attempt = async {
-        let tls = connect_tls(cfg, None).await?;
-        let builder = h2_builder();
-        let (h2, connection) = builder.handshake(tls)
-            .await
-            .map_err(|e| AetherError::Masque(format!("h2 handshake: {e}")))?;
-        let driver = tokio::spawn(async move {
-            let _ = connection.await;
-        });
-        let mut h2 = h2
-            .ready()
-            .await
-            .map_err(|e| AetherError::Masque(format!("h2 ready: {e}")))?;
-        let req = build_connect_request_shape(cfg, extended)?;
-        let (resp_fut, mut send_stream) = h2
-            .send_request(req, false)
-            .map_err(|e| AetherError::Masque(format!("send_request: {e}")))?;
-        let mut response = resp_fut
-            .await
-            .map_err(|e| AetherError::Masque(format!("await response: {e}")))?;
+        let (_driver, mut send_stream, mut response, _) = request_connect_ip(cfg, extended).await?;
         let status = response.status();
         if !status.is_success() {
             let detail = response_snippet(&mut response).await;
-            driver.abort();
             return Err(AetherError::Masque(format!(
                 "h2 connect-ip status {} {detail}",
                 status.as_u16()
@@ -782,7 +797,6 @@ async fn verify_h2_shape(
         }
 
         if !data_check {
-            driver.abort();
             return Ok(());
         }
 
@@ -791,7 +805,6 @@ async fn verify_h2_shape(
         let probe = masque::build_dns_probe_packet(cfg.local_ipv4);
         let framed = masque::encode_datagram_capsule(&probe);
         if let Err(e) = send_capsule(&mut send_stream, Bytes::from(framed)).await {
-            driver.abort();
             return Err(e);
         }
 
@@ -814,14 +827,12 @@ async fn verify_h2_shape(
                                     Ok(Some(Capsule::Datagram(_))) => {
                                         probe_successes += 1;
                                         if probe_successes >= DATA_PROBE_REQUIRED_SUCCESSES {
-                                            driver.abort();
                                             return Ok(());
                                         }
                                         let framed = masque::encode_datagram_capsule(&probe);
                                         if let Err(e) =
                                             send_capsule(&mut send_stream, Bytes::from(framed)).await
                                         {
-                                            driver.abort();
                                             return Err(e);
                                         }
                                         resend.reset();
@@ -833,11 +844,9 @@ async fn verify_h2_shape(
                             }
                         }
                         Some(Err(e)) => {
-                            driver.abort();
                             return Err(AetherError::Masque(format!("h2 body: {e}")));
                         }
                         None => {
-                            driver.abort();
                             return Err(AetherError::Masque("h2 stream closed before data".into()));
                         }
                     }
@@ -846,7 +855,6 @@ async fn verify_h2_shape(
                 _ = resend.tick() => {
                     let framed = masque::encode_datagram_capsule(&probe);
                     if let Err(e) = send_capsule(&mut send_stream, Bytes::from(framed)).await {
-                        driver.abort();
                         return Err(e);
                     }
                 }

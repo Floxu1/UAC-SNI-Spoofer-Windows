@@ -137,6 +137,7 @@ from .settings_ui import (
 from .pow_ui import ENGINE_POW, ENGINE_XRAY, PowController
 from .direct_ui import ENGINE_DIRECT, DirectPanel
 from .tor_ui import ENGINE_TOR, TorPanel
+from .sni_scanner_view import SniScannerView
 _TOR_SETTINGS_TITLE = "Tor Settings"
 from . import tor_theme as _tor_theme
 from .icons import icon as _raw_cyber_icon, pixmap as _raw_cyber_pixmap
@@ -2983,7 +2984,8 @@ class MainWindow(LogsPageMixin, QMainWindow):
     XRAY_SETTINGS_PAGE = 12
     DIRECT_DNS_PAGE = 13
     TOR_SETTINGS_PAGE = 14
-    DIRECT_ROUTING_PAGE = 15
+    SNI_SCANNER_PAGE = 15
+    DIRECT_ROUTING_PAGE = 16
 
     def __init__(self):
         super().__init__(); self.setWindowTitle("UAC Spoofer Desktop"); self.resize(1440, 900); self.setMinimumSize(*_layout.MIN_WINDOW_SIZE)
@@ -3286,13 +3288,14 @@ class MainWindow(LogsPageMixin, QMainWindow):
             ("xray-settings", "تنظیمات Xray", "Xray Settings"),
             ("direct-dns", "آزمایشگاه DNS", "DNS Lab"),
             ("tor-settings", "تنظیمات Tor", _TOR_SETTINGS_TITLE),
+            ("engine-sni-scanner", "اسکنر SNI", "SNI Scanner"),
         )
         for index, (icon_name, name, english) in enumerate(entries):
             button = navigation_button(icon_name, name, english)
             button.clicked.connect(lambda _, i=index: self.show_page(i))
             self.nav.append(button)
         self.xray_settings_button = self.nav[self.XRAY_SETTINGS_PAGE]
-        ordered_nav = (*self.nav[:7], self.nav[self.GLOBAL_SETTINGS_PAGE],
+        ordered_nav = (*self.nav[:4], self.nav[self.SNI_SCANNER_PAGE], *self.nav[4:7], self.nav[self.GLOBAL_SETTINGS_PAGE],
                        self.nav[self.POW_SETTINGS_PAGE], self.nav[self.DIRECT_SETTINGS_PAGE],
                        self.nav[self.DIRECT_DNS_PAGE], self.nav[self.TOR_SETTINGS_PAGE],
                        self.xray_settings_button, self.nav[8])
@@ -3334,15 +3337,16 @@ class MainWindow(LogsPageMixin, QMainWindow):
         self._xray_settings_form = None
         self.dns_lab_page = DirectDnsLab(self)
         self.direct_routing_view = SharedDirectRoutingView(self)
+        self.sni_scanner_page = SniScannerView(self)
         pages.extend((self.global_settings_page, self.pow_controller.build_settings_page(),
                       self.direct_controller.build_settings_page(), self.xray_settings_page,
                       self.dns_lab_page, self.tor_controller.build_settings_page(),
-                      self.direct_routing_view))
+                      self.sni_scanner_page, self.direct_routing_view))
         for page, object_name in zip(pages, (
                 "homePage", "configsPage", "sniMakerPage", "sniLabPage",
                 "liveLogsPage", "appBypassPage", "toolsPage", "powPage", "supportPage",
                 "globalSettingsPage", "powSettingsPage", "directSettingsPage", "xraySettingsPage",
-                "directDnsPage", "torSettingsPage", "directRoutingPage")):
+                "directDnsPage", "torSettingsPage", "sniScannerPage", "directRoutingPage")):
             page.setObjectName(object_name)
             self.stack.addWidget(page)
         self.stack.currentChanged.connect(self._place_activity_bar)
@@ -4984,6 +4988,17 @@ class MainWindow(LogsPageMixin, QMainWindow):
         button = getattr(self, "pow_country_button", None)
         if controller is None or button is None:
             return
+        if controller.store.personal_psiphon():
+            title = self.tr("کانفیگ شخصی سایفون", "Personal Psiphon config")
+            subtitle = self.tr("انتخاب‌شده برای اتصال بعدی", "Selected for the next connection")
+            button.set_value(bolt_badge(38), title, subtitle)
+            button.setToolTip(title)
+            self._set_bilingual(
+                self.country_description,
+                "با اتصال مجدد، برنامه از سرور کانفیگ شخصی استفاده می‌کند.",
+                "Reconnect to use the server from your personal config.",
+            )
+            return
         if selected is None:
             selected = controller.store.snapshot().exit_country_code
         code = (selected or "").strip().upper()
@@ -5033,15 +5048,18 @@ class MainWindow(LogsPageMixin, QMainWindow):
         except Exception:
             remembered = None
         current = controller.store.snapshot().exit_country_code
-        dialog = PowCountryPicker(self, current, remembered)
-        if dialog.exec() and dialog.selected_code is not None:
+        dialog = PowCountryPicker(self, current, remembered, personal_store=controller.store)
+        if not dialog.exec():
+            return
+        if dialog.selected_code is not None:
             code = dialog.selected_code
+            controller.store.select_personal_psiphon(False)
             self._pow_setting(exit_country_code=code)
-            self._update_pow_country_selector()
             if code:
                 self.bridge.log.emit(f"PoW exit country set to {code.upper()}")
             else:
                 self.bridge.log.emit("PoW exit country set to Automatic (nearby first)")
+        self._update_pow_country_selector()
 
     def _restore_xray_home_controls(self):
         self._pow_home_loading = True
@@ -5090,6 +5108,8 @@ class MainWindow(LogsPageMixin, QMainWindow):
 
     @staticmethod
     def _nav_icon(name):
+        if name == "engine-sni-scanner":
+            return "flask"
         if name == "direct-dns":
             return "database"
         return "settings" if name in ("xray-settings", "pow-settings", "direct-settings", "tor-settings") else name
@@ -5104,6 +5124,8 @@ class MainWindow(LogsPageMixin, QMainWindow):
             return engine == ENGINE_POW
         if icon in ("direct-settings", "direct-dns"):
             return engine == ENGINE_DIRECT
+        if icon == "engine-sni-scanner":
+            return engine in (ENGINE_POW, ENGINE_DIRECT)
         if icon == "tor-settings":
             return engine == ENGINE_TOR
         return engine == ENGINE_XRAY
@@ -5112,6 +5134,8 @@ class MainWindow(LogsPageMixin, QMainWindow):
         for button in self.nav:
             icon = button.property("iconName")
             button.setVisible(self._nav_visible(icon))
+        if self.stack.currentIndex() == self.SNI_SCANNER_PAGE:
+            self.sni_scanner_page.refresh()
         self.sidebar_compact_spacer.setVisible(self.engine_mode == ENGINE_POW)
         self._sync_nav_selection(self.stack.currentIndex())
         try:
@@ -5568,6 +5592,8 @@ class MainWindow(LogsPageMixin, QMainWindow):
             self.dns_lab_page.refresh()
         elif index == self.TOR_SETTINGS_PAGE:
             self.tor_controller.refresh()
+        elif index == self.SNI_SCANNER_PAGE:
+            self.sni_scanner_page.refresh()
         elif index == self.DIRECT_ROUTING_PAGE and previous_index != index:
             self.direct_routing_view.open()
         self._sync_nav_selection(index)
@@ -6015,6 +6041,7 @@ class MainWindow(LogsPageMixin, QMainWindow):
         for page in self.stack.findChildren(SettingsPage):
             page.refresh_labels()
         self.global_settings_page.refresh_labels()
+        self.sni_scanner_page.refresh()
         for index, (fa, en) in enumerate((("پیشنهادی", "Suggested"), ("دستی", "Manual"), ("کانفیگ‌های من", "My configs"))):
             self.config_segments.setTabText(index, self._ui_text(fa, en))
         self.config_search.setPlaceholderText(self._ui_text("جست‌وجوی کانفیگ‌ها…", "Search configs…"))

@@ -119,6 +119,9 @@ class DirectCoordinator:
         self._status = DirectStatus()
         self._carrier = DirectCarrier(self.store, identity_path(pow_directory), _network_key, log)
 
+    def sni_probe_profile(self, network: str) -> tuple[str, dict] | None:
+        return self._carrier.sni_probe_profile(network)
+
     @property
     def status(self) -> DirectStatus:
         with self._lock:

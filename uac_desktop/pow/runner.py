@@ -364,18 +364,25 @@ def follow_core_log(
     else:
         offset = path.stat().st_size if path.exists() else 0
     pending = ""
-    while not stop.is_set():
+    while True:
+        final_read = stop.is_set()
         if not path.exists():
+            if final_read:
+                break
             stop.wait(0.2)
             continue
         try:
             size = path.stat().st_size
         except OSError:
+            if final_read:
+                break
             stop.wait(0.2)
             continue
         if size < offset:
             offset = 0
         if size == offset:
+            if final_read:
+                break
             stop.wait(0.2)
             continue
         try:
@@ -384,6 +391,8 @@ def follow_core_log(
                 chunk = handle.read()
                 offset = handle.tell()
         except OSError:
+            if final_read:
+                break
             stop.wait(0.2)
             continue
         pending += chunk
@@ -396,6 +405,8 @@ def follow_core_log(
                 callback(message)
             except Exception:
                 pass
+        if final_read:
+            break
     if pending.strip():
         message = core_message(pending)
         if message:
@@ -431,6 +442,7 @@ class AetherProcess:
 
         self.recent_lines: deque = deque(maxlen=12)
         self._last_returncode = None
+        self._failure_detail = ""
 
     @property
     def running(self) -> bool:
@@ -458,6 +470,14 @@ class AetherProcess:
         forced_peer = (extra_env or {}).get("AETHER_MASQUE_H2_PEER")
         if forced_peer:
             payload["forced_peer"] = forced_peer
+        config_path = str(payload.get("config_path") or "")
+        core_log = Path(config_path).parent / "aether-core.log" if config_path and tail_core_log else None
+        offset = 0
+        if core_log is not None:
+            try:
+                offset = core_log.stat().st_size
+            except OSError:
+                pass
         session_config = _write_pow_config(payload)
         try:
             process = subprocess.Popen(
@@ -485,19 +505,20 @@ class AetherProcess:
             self._ready.clear()
             self._verified_h2_peer = ""
             self._traffic = (0, 0)
+            self._failure_detail = ""
+            self.recent_lines.clear()
+            self._last_returncode = None
             self._process = process
             self._config = session_config
         self._reader = threading.Thread(
             target=self._drain, args=(process,), name="pow-aether-log", daemon=True
         )
         self._reader.start()
-        config_path = str(payload.get("config_path") or "")
-        if config_path and tail_core_log:
-            core_log = Path(config_path).parent / "aether-core.log"
+        if core_log is not None:
             self._tail_stop.clear()
             self._tail = threading.Thread(
                 target=follow_core_log,
-                args=(core_log, self._tail_stop, self._deliver),
+                args=(core_log, self._tail_stop, self._deliver, offset),
                 name="pow-aether-core-log",
                 daemon=True,
             )
@@ -508,8 +529,8 @@ class AetherProcess:
         with self._lock:
             process = self._process
         code = process.poll() if process is not None else self._last_returncode
-        last = ""
-        for line in reversed(self.recent_lines):
+        last = self._failure_detail
+        for line in reversed(tuple(self.recent_lines)) if not last else ():
             text = line.strip()
             if text and not text.lower().startswith(("debug", "trace")):
                 last = text
@@ -557,11 +578,16 @@ class AetherProcess:
                             if process is self._process:
                                 self._verified_h2_peer = message.removeprefix(saved).strip()
                     if event.get("type") == "status":
+                        status = event.get("status")
                         with self._lock:
-                            if process is self._process and event.get("status") == "connected":
+                            if process is not self._process:
+                                continue
+                            if status == "connected":
                                 self._ready.set()
-                        if event.get("status") == "failed":
-                            self._deliver(f"Aether failed: {event.get('detail')}")
+                            elif status == "failed":
+                                self._failure_detail = str(event.get("detail") or "Native connection failed")
+                        if status == "failed":
+                            self._deliver(f"Aether failed: {self._failure_detail}")
                     continue
                 self._deliver(line)
         except (OSError, ValueError):
@@ -601,13 +627,13 @@ class AetherProcess:
         return False
 
     def stop(self) -> bool:
-        self._tail_stop.set()
         with self._lock:
             process = self._process
             self._process = None
             config, self._config = self._config, None
             self._ready.clear()
         if process is None:
+            self._tail_stop.set()
             return True
         pid = getattr(process, "pid", None)
         try:
@@ -636,6 +662,7 @@ class AetherProcess:
         self._reader = None
         if reader is not None and reader.is_alive():
             reader.join(timeout=2)
+        self._tail_stop.set()
         tail = self._tail
         self._tail = None
         if tail is not None and tail.is_alive():

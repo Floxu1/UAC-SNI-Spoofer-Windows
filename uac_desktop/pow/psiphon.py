@@ -72,12 +72,12 @@ class PsiphonProcess:
         with self._lock:
             return self._process, (self.bytes_sent, self.bytes_received)
 
-    def start(self, config_json: str, data_dir: Path, meek_only: bool = False) -> None:
+    def start(self, config_json: str, data_dir: Path, meek_only: bool = False, *, bundled_entries: bool = True) -> None:
         helper = find_helper()
         if helper is None:
             raise RuntimeError("uac-psiphon.exe is missing from the app bin folder")
-        entries = find_server_entries()
-        if entries is None:
+        entries = find_server_entries() if bundled_entries else None
+        if bundled_entries and entries is None:
             raise RuntimeError("PoW server entries are missing from the app assets")
         self.stop()
         data_dir = Path(data_dir)
@@ -86,7 +86,9 @@ class PsiphonProcess:
         config_path.write_text(config_json, encoding="utf-8")
         inner_dir = data_dir / "uac-pow-inner"
         inner_dir.mkdir(parents=True, exist_ok=True)
-        args = [str(helper), "-config", str(config_path), "-serverList", str(entries)]
+        args = [str(helper), "-config", str(config_path)]
+        if entries is not None:
+            args.extend(["-serverList", str(entries)])
         # DataDirectory comes inside the config JSON already; the helper also
         # accepts it there. Nothing else to pass.
         if meek_only:

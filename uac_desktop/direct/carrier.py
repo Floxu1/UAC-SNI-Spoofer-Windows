@@ -182,6 +182,21 @@ class DirectCarrier:
         self._network = network
         self._log = log
         self._binary = binary
+        self._last_scan_route: tuple[str, str, dict] | None = None
+
+    def sni_probe_profile(self, network: str) -> tuple[str, dict] | None:
+        observed = self._last_scan_route
+        if observed and observed[0] == network:
+            return observed[1], observed[2].copy()
+        profile = self._store.find_profile(network, sources=("direct",))
+        if profile:
+            return profile.peer, {
+                **profile.options,
+                "config_path": str(self._directory / "carrier.toml"),
+                "protocol": "masque",
+                "masque_transport": "h2",
+            }
+        return None
 
     def start(self, settings: DirectSettings, cancel: threading.Event,
               excluded_ip: str | None = None) -> NativeAttempt:
@@ -257,6 +272,7 @@ class DirectCarrier:
         config.update({
             "config_path": str(config_path), "wireguard_config_path": str(self._directory / "wireguard.toml"),
             "protocol": "masque", "masque_transport": "h2", "scan_mode": settings.scan_mode,
+            "direct_h2_sni": settings.masque_h2_sni,
             "listen": f"127.0.0.1:{port}", "endpoint_cache_path": str(self._pow_identity),
             "h2_fragmentation": fragmentation, "api_camo": "auto", "log_level": "info",
         })
@@ -280,6 +296,7 @@ class DirectCarrier:
     def remember_verified(self, attempt: NativeAttempt) -> None:
         if not attempt.selected_peer or not attempt.network or self._network() != attempt.network:
             return
+        self._last_scan_route = (attempt.network, attempt.selected_peer, attempt.config.copy())
         if attempt.profile != "verified_pow_h2":
             self._store.save_verified("direct", attempt.network, attempt.selected_peer, attempt.config)
         if attempt.profile == "compatibility":

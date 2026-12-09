@@ -54,6 +54,7 @@ from .config import (
     psiphon_wait_seconds,
 )
 from .identity import read_identity
+from .personal_psiphon import build_personal_config
 from .psiphon import PsiphonProcess
 from .regions import egress_region, region_name
 from .runner import AetherProcess, prepare_identity, tcp_accepts
@@ -177,6 +178,7 @@ class PowCoordinator:
         self._dialing = ""
         # Speed options state (all idle when the toggles are off).
         self._speed = PowSettings()
+        self._personal_psiphon: dict = {}
         self._extras: list = []
         self._router = None
         self._chain_port = CHAIN_SOCKS_PORT
@@ -776,6 +778,7 @@ class PowCoordinator:
         status.update(PowPhase.STARTING, 5, "Starting UAC PoW")
 
         self._speed = settings
+        self._personal_psiphon = self._store.personal_psiphon()
         try:
             expired = self._store.expire_path_cache()
             if expired:
@@ -790,10 +793,10 @@ class PowCoordinator:
         plan = outer_plan(settings, mci)
         self._log_speed_options(settings, mci)
         experimental = settings.link_recipe in EXPERIMENTAL_H3_RECIPES
-        psiphon_only = settings.exit_mode == EXIT_PSIPHON
+        psiphon_only = bool(self._personal_psiphon) or settings.exit_mode == EXIT_PSIPHON
         outer = None
         fast_direct = (
-            settings.exit_mode == EXIT_CHAIN and not experimental
+            not psiphon_only and settings.exit_mode == EXIT_CHAIN and not experimental
             and settings.direct_psiphon_first and self._try_direct_psiphon_fast(settings)
         )
         if not psiphon_only and not fast_direct:
@@ -803,7 +806,7 @@ class PowCoordinator:
             if outer is not None and not experimental and not self._stop.is_set():
                 self._start_parallel_masque(settings, mci)
         self._ensure_active()
-        chain = settings.exit_mode != EXIT_WARP
+        chain = psiphon_only or settings.exit_mode != EXIT_WARP
         if outer is None and (not chain or (experimental and not psiphon_only)):
             raise PowEngineError("WARP did not come up")
 
@@ -877,6 +880,11 @@ class PowCoordinator:
         if proxy_mode or self._tun_fell_back:
             return f"UAC PoW ready · Proxy 127.0.0.1:{self._exit_port}"
         return ready
+
+    def sni_probe_profile(self, network: str) -> tuple[str, dict] | None:
+        if network == self._network_key:
+            return self._aether.verified_h2_profile()
+        return None
 
     def _remember_h2_for_direct(self) -> None:
         network = self._network_key
@@ -1105,6 +1113,7 @@ class PowCoordinator:
             )
             if protocol == "masque":
                 self._log_h2_fragment(settings, plan_now)
+            started = time.monotonic()
             if h3_first:
                 ready = self._dial_irancell_h3(settings, mci, attempt_scan, budget, discovery)
             else:
@@ -1160,7 +1169,13 @@ class PowCoordinator:
                 if not self._owner_epoch_stale():
                     self._aether.stop()
                 return None
-            self._emit_log(f"{label} did not come up in {budget // 1000}s")
+            elapsed = time.monotonic() - started
+            if self._aether.running:
+                reason = "no readiness signal before the deadline"
+            else:
+                exit_detail = getattr(self._aether, "exit_detail", lambda: "no native detail")
+                reason = f"engine exited ({exit_detail()})"
+            self._emit_log(f"{label} startup ended after {elapsed:.1f}s (limit {budget / 1000:g}s): {reason}")
             try:
                 self._aether.stop()
             except Exception:
@@ -1960,6 +1975,25 @@ class PowCoordinator:
         return ladder, start, reason
 
     def _start_psiphon_tunnel(self, settings: PowSettings, *, retune: bool = False) -> None:
+        if self._personal_psiphon:
+            data_dir = self._data_dir / "uac-pow-personal"
+            config = build_personal_config(
+                self._personal_psiphon, data_dir, self._psiphon_port, iran_direct=settings.iran_direct,
+            )
+            self._emit_log("Starting personal Psiphon configuration")
+            with self._lock:
+                self._ensure_active()
+                self._psiphon.start(config, data_dir, bundled_entries=False)
+            timeout = psiphon_wait_seconds(config, 35)
+            if retune:
+                timeout = min(timeout, _INNER_RETUNE_TIMEOUT_S)
+            if not self._psiphon.wait_connected(timeout, self._dial_stop()):
+                self._ensure_active()
+                raise PowEngineError("Personal Psiphon configuration could not connect")
+            self._ensure_active()
+            self._inner_config = config
+            return
+
         from .config import (
             NEARBY,
             NEARBY_PHASE_TIMEOUT_SECONDS,
@@ -2239,7 +2273,7 @@ class PowCoordinator:
                 router = self._inner_router
                 router.set_upstreams([self._psiphon_port])
             self._exit_port = router.listen_port
-            if not self._speed.psiphon_tunnel_pool:
+            if self._personal_psiphon or not self._speed.psiphon_tunnel_pool:
                 return
             process = PsiphonProcess()
             self._psiphon_secondary = process
@@ -2363,7 +2397,8 @@ class PowCoordinator:
 
     def _ghost_eligible(self) -> bool:
         return (
-            not self._proxy_mode and not self._paused and self.running and not self._stop.is_set()
+            not self._personal_psiphon and not self._proxy_mode and not self._paused
+            and self.running and not self._stop.is_set()
             and self._tun_process is not None and self._tun_process.poll() is None
             and self._inner_router is not None and not self._speed.psiphon_tunnel_pool
             and self._psiphon_ghost is None and bool(self._inner_config) and self._psiphon.running
@@ -2997,11 +3032,14 @@ class PowCoordinator:
             self._status.scan(mapped, parts[-1] if len(parts) > 2 else "other")
         else:
             failed = mapped.startswith(
-                ("Every saved", "Tunnel did not", "UDP/1701 did not", "No usable MASQUE")
+                ("Every saved", "Tunnel did not", "UDP/1701 did not", "No usable MASQUE",
+                 "MASQUE H2 startup failed", "Aether failed:")
             )
             self._status.note(mapped, failed)
 
     def _on_psiphon_notice(self, kind: str, data: dict) -> None:
+        if self._personal_psiphon and kind != "ConnectedServerRegion":
+            return
         if kind == "log":
             message = str(data.get("message", ""))[:300]
             if message:
