@@ -36,6 +36,38 @@ def test_ipinfo_parse():
     assert info["asn"] == "AS13335" and info["org"] == "Cloudflare"
 
 
+def test_ip2location_parse():
+    info = I._norm_ip2location({"ip": "8.8.8.8", "country_code": "US", "region_name": "California",
+                                "city_name": "Mountain View", "time_zone": "-08:00", "asn": "15169",
+                                "as": "Google LLC", "is_proxy": False})
+    assert (info["ip"], info["country"], info["city"], info["region"]) == ("8.8.8.8", "US", "Mountain View", "California")
+    assert (info["asn"], info["org"], info["timezone"], info["source"]) == ("AS15169", "Google LLC", "", "ip2location.io")
+
+
+def test_ip2location_error_answer_raises():
+    try:
+        I._norm_ip2location({"error": {"error_code": 10001, "error_message": "Invalid IP address."}})
+    except ValueError as exc:
+        assert "Invalid IP address" in str(exc)
+    else:
+        raise AssertionError("error answer was accepted")
+
+
+def test_ip2location_is_the_last_fallback():
+    I._IPINFO_DEAD["until"] = 0
+    calls = []
+    def get(url, port):
+        calls.append(url)
+        if "ip2location" not in url:
+            raise OSError("blocked")
+        return {"ip": "5.6.7.8", "country_code": "NL", "city_name": "Amsterdam", "region_name": "Noord-Holland",
+                "asn": "60781", "as": "LeaseWeb Netherlands B.V.", "time_zone": "+01:00"}
+    info = I.fetch_fast(20809, get=get)
+    assert info["source"] == "ip2location.io" and info["country"] == "NL" and info["asn"] == "AS60781"
+    assert calls[-1] == "https://api.ip2location.io/" and not any("ipinfo" in u for u in calls)
+    I._IPINFO_DEAD["until"] = 0
+
+
 def test_direct_identity_prefers_vote_over_transit_geo():
     info = I.direct_identity(identity_fn=lambda: {"family": "mci", "fa": "همراه اول", "en": "MCI", "country": "", "asn": "AS197207"},
                              details_fn=lambda _p: {"ip": "5.1.1.1", "country": "AZ", "source": "ipinfo.io"})
