@@ -104,10 +104,25 @@ def _norm_ipapi(d):
             "hostname": d.get("reverse", ""), "source": "ip-api.com"}
 
 
+def _norm_ip2location(d):
+    if d.get("error"):
+        err = d["error"]
+        raise ValueError((err.get("error_message") if isinstance(err, dict) else str(err)) or "ip2location failed")
+    asn = str(d.get("asn") or "")
+    org = str(d.get("as") or "")
+    # Keyless answers carry no ISP and give time_zone as a UTC offset ("+03:30"),
+    # not an IANA name, so it is left out rather than shown as a city.
+    return {"ip": d.get("ip", ""), "city": d.get("city_name", ""), "region": d.get("region_name", ""),
+            "country": str(d.get("country_code", "")).upper(), "org": "" if org == "-" else org,
+            "isp": "", "asn": f"AS{asn}" if asn.isdigit() else "", "timezone": "",
+            "hostname": "", "source": "ip2location.io"}
+
+
 DETAIL_SOURCES = (
     ("https://ipwho.is/", _norm_ipwho),
     ("http://ip-api.com/json/?fields=status,message,query,city,regionName,countryCode,isp,org,as,timezone,reverse", _norm_ipapi),
     ("https://ipinfo.io/json", _norm_ipinfo),
+    ("https://api.ip2location.io/", _norm_ip2location),
 )
 
 # ipinfo.io does not answer on some Iranian networks: after one failure it is
@@ -141,7 +156,7 @@ def _sources(include_ipinfo=True):
 
 
 def fetch_details(proxy_port=None, timeout: float = 4.0, get=None, include_ipinfo=True) -> dict:
-    """ipwho.is -> ip-api -> ipinfo (skipped when known-unreachable)."""
+    """ipwho.is -> ip-api -> ipinfo (skipped when known-unreachable) -> ip2location.io."""
     import time as _t
     errors = []
     session = None
@@ -173,7 +188,7 @@ def fetch_details(proxy_port=None, timeout: float = 4.0, get=None, include_ipinf
 
 
 def fetch_fast(proxy_port=None, timeout: float = 3.0, get=None) -> dict:
-    """Card lookup: one fast source (ipwho.is, then ip-api), 3s each, no ipinfo."""
+    """Card lookup: one fast source (ipwho.is, then ip-api, then ip2location.io), 3s each, no ipinfo."""
     return fetch_details(proxy_port, timeout=timeout, get=get, include_ipinfo=False)
 
 
